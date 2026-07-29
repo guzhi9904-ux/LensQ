@@ -6,7 +6,6 @@ from models.LMClass import LMClass
 import torch
 import time
 from datautils import get_loaders
-from lm_eval import evaluator
 from pprint import pprint
 from parallel_utils import map_layers_to_multi_gpus, get_lowest_occupied_gpu
 import torch.nn as nn
@@ -90,13 +89,16 @@ def evaluate(lm, args, logger):
         elif "falcon" in args.net.lower():
             lm.model.transformer = lm.model.transformer.to(lm.device)
 
+    if args.deactive_amp:
+        lm.model.float()
+
 
     if args.eval_ppl:
-        # for dataset in ["wikitext2", "ptb", "c4","ptb-new",'c4-new']:
-        for dataset in ["wikitext2", "c4"]:
+        ppl_datasets = [name.strip() for name in args.ppl_datasets.split(",") if name.strip()]
+        for dataset in ppl_datasets:
             cache_testloader = f'{args.cache_dir}/testloader_{args.model_family}_{dataset}_all.cache'
             if os.path.exists(cache_testloader):
-                testloader = torch.load(cache_testloader)
+                testloader = torch.load(cache_testloader, weights_only=False)
                 logger.info(f"load calibration from {cache_testloader}")
             else:
                 dataloader, testloader = get_loaders(
@@ -112,11 +114,12 @@ def evaluate(lm, args, logger):
                 testenc = testloader.input_ids
 
             nsamples = testenc.numel() // lm.seqlen
+            eval_samples = nsamples if args.limit == -1 else min(nsamples, args.limit + 1)
             use_cache = lm.model.config.use_cache
             lm.model.config.use_cache = False
             lm.model.eval()
             nlls = []
-            for i in tqdm(range(nsamples)):
+            for i in tqdm(range(eval_samples)):
                 batch = testenc[:, (i * lm.seqlen) : ((i + 1) * lm.seqlen)].to(lm.device)
                 if "opt" in args.net.lower():
                     outputs = lm.model.model.decoder(batch)
@@ -137,14 +140,14 @@ def evaluate(lm, args, logger):
                 )
                 neg_log_likelihood = loss.float() * lm.seqlen
                 nlls.append(neg_log_likelihood)
-                if i == args.limit:
-                    break
 
-            ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * lm.seqlen))
+            ppl = torch.exp(torch.stack(nlls).sum() / (len(nlls) * lm.seqlen))
             logger.info(f'{dataset} : {ppl.item()}')
             lm.model.config.use_cache = use_cache
             results[dataset] = ppl.item()
     if args.tasks != "":
+        from lm_eval import evaluator
+
         t_results = evaluator.simple_evaluate(
             lm,
             tasks=args.tasks,
@@ -204,6 +207,11 @@ def main():
     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
     parser.add_argument("--tasks", default="")
     parser.add_argument("--eval_ppl", action="store_true")
+    parser.add_argument(
+        "--ppl_datasets",
+        default="wikitext2,c4",
+        help="Comma-separated datasets for --eval_ppl. Use wikitext2 for quick smoke tests.",
+    )
     parser.add_argument("--num_fewshot", type=int, default=0)
     parser.add_argument("--wbits", type=int, default=4)
     parser.add_argument("--abits", type=int, default=16)
@@ -326,7 +334,7 @@ def main():
         # load calibration dataset
         cache_dataloader = f'{args.cache_dir}/dataloader_{args.model_family}_{args.calib_dataset}_{args.nsamples}.cache'
         if os.path.exists(cache_dataloader):
-            dataloader = torch.load(cache_dataloader)
+            dataloader = torch.load(cache_dataloader, weights_only=False)
             logger.info(f"load calibration from {cache_dataloader}")
         else:
             dataloader, _ = get_loaders(

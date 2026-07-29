@@ -202,6 +202,8 @@ def omniquant(
         else:
             qlayer = DecoderLayer(lm.model.config, layer, args)
         qlayer = qlayer.to(dev)
+        if args.deactive_amp and args.epochs > 0:
+            qlayer.float()
 
         
         # obtain output of full-precision model
@@ -274,7 +276,10 @@ def omniquant(
                 logger.info(f"layer {i} iter {epochs} loss:{loss_mean} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
             clear_temp_variable(qlayer)
             del optimizer
-        qlayer.half() 
+        if args.deactive_amp:
+            qlayer.float()
+        else:
+            qlayer.half()
         # real smooth and quantization
         smooth_and_quant_inplace(qlayer, args, is_llama)
         if args.epochs>0:

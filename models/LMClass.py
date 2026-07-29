@@ -25,8 +25,13 @@ class LMClass(BaseLM):
         )
 
         self.tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=False,legacy=False)
-        # self.model = AutoModelForCausalLM.from_pretrained(args.model, config=config, device_map='cpu',torch_dtype=config.torch_dtype)
-        self.model = AutoModelForCausalLM.from_pretrained(args.model, config=config, device_map='cpu',torch_dtype=torch.float16)
+        # Loading without device_map keeps the default CPU placement and avoids an
+        # unnecessary accelerate dependency for local smoke tests.
+        self.model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            config=config,
+            torch_dtype=torch.float16,
+        )
         self.seqlen = self.model.config.max_position_embeddings
         self.model.eval()
         self.vocab_size = self.tokenizer.vocab_size

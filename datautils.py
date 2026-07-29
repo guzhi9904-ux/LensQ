@@ -1,9 +1,41 @@
 import pdb
 from transformers import AutoTokenizer
-from datasets import load_dataset
 import numpy as np
 import torch
 import random
+from pathlib import Path
+
+
+def _load_dataset(*args, **kwargs):
+    from datasets import load_dataset
+
+    return load_dataset(*args, **kwargs)
+
+
+def _load_local_wikitext_split(split):
+    dataset_root = (
+        Path(__file__).resolve().parent.parent
+        / "PTQ"
+        / "RTN"
+        / "assets"
+        / "datasets"
+        / "wikitext-2-raw-v1"
+        / split
+    )
+    arrow_files = sorted(dataset_root.glob("data-*.arrow"))
+    if not arrow_files:
+        return None
+    try:
+        import pyarrow.ipc as pa_ipc
+    except ImportError:
+        return None
+
+    texts = []
+    for arrow_file in arrow_files:
+        with pa_ipc.open_stream(str(arrow_file)) as reader:
+            table = reader.read_all()
+            texts.extend(table["text"].to_pylist())
+    return texts
 
 
 def set_seed(seed):
@@ -15,7 +47,7 @@ def set_seed(seed):
 
 def get_pile(nsamples, seed, seqlen, model):
     print("get_pile")
-    traindata = load_dataset("json", data_files='/cpfs01/user/chenmengzhao/prompt_quantization/val.jsonl.zst', split="train")
+    traindata = _load_dataset("json", data_files='/cpfs01/user/chenmengzhao/prompt_quantization/val.jsonl.zst', split="train")
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
     trainenc = tokenizer("\n\n".join(traindata['text'][:1000]), return_tensors='pt')
@@ -34,12 +66,17 @@ def get_pile(nsamples, seed, seqlen, model):
 
 def get_wikitext2(nsamples, seed, seqlen, model):
     print("get_wikitext2")
-    traindata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='train')
-    testdata = load_dataset('wikitext', 'wikitext-2-raw-v1', split='test')
+    train_text = _load_local_wikitext_split("train")
+    test_text = _load_local_wikitext_split("test")
+    if train_text is None or test_text is None:
+        traindata = _load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='train')
+        testdata = _load_dataset('Salesforce/wikitext', 'wikitext-2-raw-v1', split='test')
+        train_text = traindata["text"]
+        test_text = testdata["text"]
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
-    trainenc = tokenizer("\n\n".join(traindata['text']), return_tensors='pt')
-    testenc = tokenizer("\n\n".join(testdata['text']), return_tensors='pt')
+    trainenc = tokenizer("\n\n".join(train_text), return_tensors='pt')
+    testenc = tokenizer("\n\n".join(test_text), return_tensors='pt')
 
     
     random.seed(seed)
@@ -55,8 +92,8 @@ def get_wikitext2(nsamples, seed, seqlen, model):
 
 def get_ptb(nsamples, seed, seqlen, model):
     print("get_ptb")
-    traindata = load_dataset('ptb_text_only', 'penn_treebank', split='train')
-    valdata = load_dataset('ptb_text_only', 'penn_treebank', split='validation')
+    traindata = _load_dataset('ptb_text_only', 'penn_treebank', split='train')
+    valdata = _load_dataset('ptb_text_only', 'penn_treebank', split='validation')
 
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
@@ -77,10 +114,10 @@ def get_ptb(nsamples, seed, seqlen, model):
 
 def get_c4(nsamples, seed, seqlen, model):
     print("get_c4")
-    traindata = load_dataset(
+    traindata = _load_dataset(
         'allenai/c4', data_files={'train': 'en/c4-train.00000-of-01024.json.gz'}, split='train'
     )
-    valdata = load_dataset(
+    valdata = _load_dataset(
         'allenai/c4', data_files={'validation': 'en/c4-validation.00000-of-00008.json.gz'}, split='validation'
     )
 
@@ -119,8 +156,8 @@ def get_c4(nsamples, seed, seqlen, model):
 
 def get_ptb_new(nsamples, seed, seqlen, model):
     print("get_ptb_new")
-    traindata = load_dataset('ptb_text_only', 'penn_treebank', split='train')
-    testdata  = load_dataset('ptb_text_only', 'penn_treebank', split='test')
+    traindata = _load_dataset('ptb_text_only', 'penn_treebank', split='train')
+    testdata  = _load_dataset('ptb_text_only', 'penn_treebank', split='test')
 
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
@@ -142,10 +179,10 @@ def get_ptb_new(nsamples, seed, seqlen, model):
 
 def get_c4_new(nsamples, seed, seqlen, model):
     print("get_c4_new")
-    traindata = load_dataset(
+    traindata = _load_dataset(
         'allenai/c4', data_files={'train': 'en/c4-train.00000-of-01024.json.gz'}, split='train'
     )
-    valdata = load_dataset(
+    valdata = _load_dataset(
         'allenai/c4', data_files={'validation': 'en/c4-validation.00000-of-00008.json.gz'}, split='validation'
     )
 

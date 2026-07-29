@@ -2,7 +2,11 @@ import torch
 # from torch._six import inf
 from math import inf
 import logging
-from termcolor import colored
+try:
+    from termcolor import colored
+except ImportError:
+    def colored(text, *_, **__):
+        return text
 import sys
 import os
 import time
