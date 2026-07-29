@@ -6,6 +6,18 @@ import random
 from pathlib import Path
 
 
+_PTB_TEXT_URLS = {
+    "train": "https://raw.githubusercontent.com/wojzaremba/lstm/master/data/ptb.train.txt",
+    "validation": "https://raw.githubusercontent.com/wojzaremba/lstm/master/data/ptb.valid.txt",
+    "test": "https://raw.githubusercontent.com/wojzaremba/lstm/master/data/ptb.test.txt",
+}
+_PTB_TEXT_FILES = {
+    "train": "ptb.train.txt",
+    "validation": "ptb.valid.txt",
+    "test": "ptb.test.txt",
+}
+
+
 def _load_dataset(*args, **kwargs):
     from datasets import load_dataset
 
@@ -36,6 +48,52 @@ def _load_local_wikitext_split(split):
             table = reader.read_all()
             texts.extend(table["text"].to_pylist())
     return texts
+
+
+def _load_local_ptb_text_split(split):
+    dataset_root = (
+        Path(__file__).resolve().parent.parent
+        / "PTQ"
+        / "RTN"
+        / "assets"
+        / "datasets"
+        / "ptb_text_only"
+    )
+    text_file = dataset_root / _PTB_TEXT_FILES[split]
+    if not text_file.exists():
+        return None
+    return text_file.read_text(encoding="utf-8").splitlines()
+
+
+def _load_ptb_text_split(split):
+    local_text = _load_local_ptb_text_split(split)
+    if local_text is not None:
+        return local_text
+
+    try:
+        dataset = _load_dataset(
+            "text",
+            data_files={split: _PTB_TEXT_URLS[split]},
+            split=split,
+        )
+        return dataset["text"]
+    except Exception as raw_error:
+        import datasets
+
+        datasets_major = int(datasets.__version__.split(".")[0])
+        if datasets_major >= 4:
+            raise RuntimeError(
+                "Failed to load PTB from raw text files. datasets>=4 no longer "
+                "supports the legacy ptb_text_only dataset script. Either make "
+                "raw.githubusercontent.com reachable, download ptb.train.txt/"
+                "ptb.valid.txt/ptb.test.txt into "
+                "../PTQ/RTN/assets/datasets/ptb_text_only, or use datasets<4 "
+                "in this environment."
+            ) from raw_error
+
+        legacy_split = "validation" if split == "validation" else split
+        dataset = _load_dataset("ptb_text_only", "penn_treebank", split=legacy_split)
+        return dataset["sentence"]
 
 
 def set_seed(seed):
@@ -92,14 +150,14 @@ def get_wikitext2(nsamples, seed, seqlen, model):
 
 def get_ptb(nsamples, seed, seqlen, model):
     print("get_ptb")
-    traindata = _load_dataset('ptb_text_only', 'penn_treebank', split='train')
-    valdata = _load_dataset('ptb_text_only', 'penn_treebank', split='validation')
+    train_text = _load_ptb_text_split("train")
+    val_text = _load_ptb_text_split("validation")
 
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
 
-    trainenc = tokenizer("\n\n".join(traindata['sentence']), return_tensors='pt')
-    testenc = tokenizer("\n\n".join(valdata['sentence']), return_tensors='pt')
+    trainenc = tokenizer("\n\n".join(train_text), return_tensors='pt')
+    testenc = tokenizer("\n\n".join(val_text), return_tensors='pt')
 
     random.seed(seed)
     trainloader = []
@@ -156,14 +214,14 @@ def get_c4(nsamples, seed, seqlen, model):
 
 def get_ptb_new(nsamples, seed, seqlen, model):
     print("get_ptb_new")
-    traindata = _load_dataset('ptb_text_only', 'penn_treebank', split='train')
-    testdata  = _load_dataset('ptb_text_only', 'penn_treebank', split='test')
+    train_text = _load_ptb_text_split("train")
+    test_text = _load_ptb_text_split("test")
 
 
     tokenizer = AutoTokenizer.from_pretrained(model, use_fast=False)
 
-    trainenc = tokenizer(" ".join(traindata["sentence"]), return_tensors="pt")
-    testenc = tokenizer(" ".join(testdata ["sentence"]), return_tensors="pt")
+    trainenc = tokenizer(" ".join(train_text), return_tensors="pt")
+    testenc = tokenizer(" ".join(test_text), return_tensors="pt")
 
     random.seed(seed)
     trainloader = []
