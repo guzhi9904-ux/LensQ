@@ -114,3 +114,51 @@ Main signals to inspect:
 The goal is not to claim the current LensQ loss is final. The goal is to test
 whether a trajectory-aware objective can reduce harmful trajectory drift under a
 stronger Qwen2.5 W4A4 perturbation.
+
+## 6. Targeted LensQ variants
+
+The first all-layer LensQ run is only a smoke test. The more relevant variants
+focus the loss on mid/late layers where trajectory diagnostics usually show the
+largest harmful drift:
+
+```bash
+cd $LENSQ_REPO
+bash scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh
+```
+
+This runs:
+
+```bash
+# late-only full-vocab KL
+layers 18-26, lambda=0.02
+
+# depth ramp full-vocab KL
+layers 10-26, lambda 0.005 -> 0.03
+
+# late-only confidence-weighted top-k CE
+layers 18-26, lambda=0.02, topk=10
+```
+
+To run only the confidence-weighted top-k variant:
+
+```bash
+RUN_BASELINE=0 \
+RUN_LENSQ=1 \
+LENSQ_LAMBDA=0.02 \
+LENSQ_START_LAYER=18 \
+LENSQ_END_LAYER=26 \
+LENSQ_LOSS=topk_ce \
+LENSQ_TOPK=10 \
+LENSQ_TOKEN_WEIGHT=confidence \
+LENSQ_TAG=late18-26-topkce10-conf-l002 \
+bash scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh
+```
+
+Then diagnose that run:
+
+```bash
+RUN_OMNI_DIAG=0 \
+RUN_LENSQ_DIAG=1 \
+LENSQ_TAG=late18-26-topkce10-conf-l002 \
+bash scripts/lensq/qwen25_w4a4_trajectory_diag.sh
+```

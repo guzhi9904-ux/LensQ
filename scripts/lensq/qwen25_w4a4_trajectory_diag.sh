@@ -9,6 +9,7 @@ NET="${NET:-qwen2.5-7b-instruct}"
 NSAMPLES="${NSAMPLES:-64}"
 EPOCHS="${EPOCHS:-10}"
 LENSQ_LAMBDA="${LENSQ_LAMBDA:-0.02}"
+LENSQ_TAG="${LENSQ_TAG:-l${LENSQ_LAMBDA}}"
 RUN_OMNI_DIAG="${RUN_OMNI_DIAG:-1}"
 RUN_LENSQ_DIAG="${RUN_LENSQ_DIAG:-1}"
 
@@ -50,11 +51,11 @@ fi
 if [[ "$RUN_LENSQ_DIAG" == "1" ]]; then
   python scripts/lensq/lens_diagnostic.py \
     "${common_args[@]}" \
-    --resume "log/${NET}-w4a4-lensq-l${LENSQ_LAMBDA}-n${NSAMPLES}-e${EPOCHS}/omni_parameters.pth" \
-    --output_dir "log/lensq_diag/${NET}/lensq_w4a4_l${LENSQ_LAMBDA}_n${NSAMPLES}_e${EPOCHS}_traj"
+    --resume "log/${NET}-w4a4-lensq-${LENSQ_TAG}-n${NSAMPLES}-e${EPOCHS}/omni_parameters.pth" \
+    --output_dir "log/lensq_diag/${NET}/lensq_w4a4_${LENSQ_TAG}_n${NSAMPLES}_e${EPOCHS}_traj"
 fi
 
 python scripts/lensq/summarize_trajectory.py \
   --run Omni-W4A4="log/lensq_diag/${NET}/omni_w4a4_lwc_let_n${NSAMPLES}_e${EPOCHS}_traj" \
-  --run LensQ-W4A4="log/lensq_diag/${NET}/lensq_w4a4_l${LENSQ_LAMBDA}_n${NSAMPLES}_e${EPOCHS}_traj" \
+  --run LensQ-W4A4="log/lensq_diag/${NET}/lensq_w4a4_${LENSQ_TAG}_n${NSAMPLES}_e${EPOCHS}_traj" \
   --output_csv "log/lensq_diag/${NET}/w4a4_trajectory_compare.csv"

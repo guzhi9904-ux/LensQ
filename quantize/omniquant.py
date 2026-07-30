@@ -85,13 +85,16 @@ def _load_lensq_lens(model, args, dev, logger):
     lens.requires_grad_(False)
     if logger is not None:
         logger.info(
-            "Loaded frozen LensQ tuned lens from %s with lambda=%s, schedule=%s, lambda_min=%s, power=%s, positions=%s",
+            "Loaded frozen LensQ tuned lens from %s with lambda=%s, schedule=%s, lambda_min=%s, power=%s, positions=%s, loss=%s, topk=%s, token_weight=%s",
             lens_path,
             getattr(args, "lensq_lambda", 0.0),
             getattr(args, "lensq_lambda_schedule", "constant"),
             getattr(args, "lensq_lambda_min", 0.0),
             getattr(args, "lensq_lambda_power", 1.0),
             getattr(args, "lensq_positions", 0),
+            getattr(args, "lensq_loss", "full_kl"),
+            getattr(args, "lensq_topk", 10),
+            getattr(args, "lensq_token_weight", "none"),
         )
     return lens
 
@@ -135,12 +138,41 @@ def _lensq_lambda_for_block(args, block_idx, num_blocks, lens=None):
     return min_lambda + (max_lambda - min_lambda) * (progress ** power)
 
 
-def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, max_positions):
+def _lensq_confidence_weights(teacher_logits, args):
+    weight_mode = getattr(args, "lensq_token_weight", "none")
+    if weight_mode == "none":
+        return None
+    if weight_mode != "confidence":
+        raise ValueError(f"Unsupported LensQ token weighting: {weight_mode}")
+
+    teacher_logp = teacher_logits.log_softmax(dim=-1)
+    teacher_prob = teacher_logp.exp()
+    entropy = -(teacher_prob * teacher_logp).sum(dim=-1)
+    vocab_log = math.log(teacher_logits.shape[-1])
+    confidence = (1.0 - entropy / vocab_log).clamp(
+        min=float(getattr(args, "lensq_confidence_floor", 0.0)),
+        max=1.0,
+    )
+    power = float(getattr(args, "lensq_confidence_power", 1.0))
+    if power != 1.0:
+        confidence = confidence.pow(power)
+    return confidence.detach()
+
+
+def _lensq_weighted_mean(per_position_loss, weights):
+    if weights is None:
+        return per_position_loss.mean()
+    denom = weights.sum().clamp(min=1e-6)
+    return (per_position_loss * weights).sum() / denom
+
+
+def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, args):
     lens_idx = block_idx + 1
     if lens is None or lens_idx >= len(lens):
         return None
 
     total_positions = quant_out.shape[0] * quant_out.shape[1]
+    max_positions = int(getattr(args, "lensq_positions", 0))
     num_positions = min(max_positions, total_positions)
     if num_positions <= 0:
         return None
@@ -153,13 +185,40 @@ def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, max_positions):
         fp_flat = fp_flat.index_select(0, selected)
         quant_flat = quant_flat.index_select(0, selected)
 
+    loss_type = getattr(args, "lensq_loss", "full_kl")
     with torch.no_grad():
-        teacher_logp = lens(fp_flat, idx=lens_idx).float().log_softmax(dim=-1)
-    student_logp = lens(quant_flat, idx=lens_idx).float().log_softmax(dim=-1)
-    return torch.sum(
-        teacher_logp.exp() * (teacher_logp - student_logp),
-        dim=-1,
-    ).mean()
+        teacher_logits = lens(fp_flat, idx=lens_idx).float()
+        weights = _lensq_confidence_weights(teacher_logits, args)
+    student_logits = lens(quant_flat, idx=lens_idx).float()
+
+    if loss_type == "full_kl":
+        teacher_logp = teacher_logits.log_softmax(dim=-1)
+        student_logp = student_logits.log_softmax(dim=-1)
+        per_position_loss = torch.sum(
+            teacher_logp.exp() * (teacher_logp - student_logp),
+            dim=-1,
+        )
+    elif loss_type in {"topk_kl", "topk_ce"}:
+        topk = min(int(getattr(args, "lensq_topk", 10)), teacher_logits.shape[-1])
+        _, teacher_topk_idx = teacher_logits.topk(topk, dim=-1)
+        teacher_topk_logits = teacher_logits.gather(dim=-1, index=teacher_topk_idx)
+        teacher_logp = teacher_topk_logits.log_softmax(dim=-1)
+        if loss_type == "topk_kl":
+            student_topk_logits = student_logits.gather(dim=-1, index=teacher_topk_idx)
+            student_logp = student_topk_logits.log_softmax(dim=-1)
+        else:
+            student_logp = student_logits.log_softmax(dim=-1).gather(
+                dim=-1,
+                index=teacher_topk_idx,
+            )
+        per_position_loss = torch.sum(
+            teacher_logp.exp() * (teacher_logp - student_logp),
+            dim=-1,
+        )
+    else:
+        raise ValueError(f"Unsupported LensQ loss: {loss_type}")
+
+    return _lensq_weighted_mean(per_position_loss, weights)
 
 def omniquant(
     lm,
@@ -430,7 +489,7 @@ def omniquant(
                                 fp_inps[index:index+args.batch_size,],
                                 quant_out,
                                 i,
-                                args.lensq_positions,
+                                args,
                             )
                             if lensq_loss is not None:
                                 loss = loss + lensq_weight * lensq_loss
@@ -452,7 +511,11 @@ def omniquant(
                 lensq_msg = ""
                 if lensq_loss_list:
                     lensq_loss_mean = torch.stack(lensq_loss_list).mean()
-                    lensq_msg = f" mse_loss:{mse_loss_mean} lensq_kl:{lensq_loss_mean} lensq_lambda:{lensq_weight}"
+                    lensq_msg = (
+                        f" mse_loss:{mse_loss_mean} lensq_kl:{lensq_loss_mean}"
+                        f" lensq_lambda:{lensq_weight} lensq_loss:{getattr(args, 'lensq_loss', 'full_kl')}"
+                        f" lensq_token_weight:{getattr(args, 'lensq_token_weight', 'none')}"
+                    )
                 logger.info(f"layer {i} iter {epochs} loss:{loss_mean}{lensq_msg} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
             clear_temp_variable(qlayer)
             del optimizer

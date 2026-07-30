@@ -246,6 +246,11 @@ def main():
     parser.add_argument("--lensq_lambda_schedule", type=str, default="constant", choices=["constant", "linear"], help="layer-wise LensQ lambda schedule")
     parser.add_argument("--lensq_lambda_min", type=float, default=0.0, help="minimum LensQ lambda for non-constant schedules")
     parser.add_argument("--lensq_lambda_power", type=float, default=1.0, help="power applied to the normalized layer depth for linear LensQ schedule")
+    parser.add_argument("--lensq_loss", type=str, default="full_kl", choices=["full_kl", "topk_kl", "topk_ce"], help="LensQ predictive loss form")
+    parser.add_argument("--lensq_topk", type=int, default=10, help="teacher top-k size for top-k LensQ losses")
+    parser.add_argument("--lensq_token_weight", type=str, default="none", choices=["none", "confidence"], help="token weighting for LensQ loss")
+    parser.add_argument("--lensq_confidence_floor", type=float, default=0.0, help="minimum confidence weight for --lensq_token_weight confidence")
+    parser.add_argument("--lensq_confidence_power", type=float, default=1.0, help="power applied to confidence weights")
     parser.add_argument("--symmetric",default=False, action="store_true", help="symmetric quantization")
     parser.add_argument("--disable_zero_point",default=False, action="store_true", help="quantization without zero_point")
     parser.add_argument("--a_dynamic_method", type=str, default="per_token", choices=["per_token"])
@@ -288,6 +293,12 @@ def main():
             parser.error("--lensq_lambda_min must be <= --lensq_lambda")
         if args.lensq_lambda_power <= 0:
             parser.error("--lensq_lambda_power must be > 0")
+        if args.lensq_loss.startswith("topk_") and args.lensq_topk <= 0:
+            parser.error("--lensq_topk must be > 0 for top-k LensQ losses")
+        if not 0.0 <= args.lensq_confidence_floor <= 1.0:
+            parser.error("--lensq_confidence_floor must be in [0, 1]")
+        if args.lensq_confidence_power <= 0:
+            parser.error("--lensq_confidence_power must be > 0")
         
     if (args.wbits<16 and args.wbits>=8) or (args.abits<16 and args.abits>=8):
         args.deactive_amp = True

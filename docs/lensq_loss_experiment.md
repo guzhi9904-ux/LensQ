@@ -24,6 +24,37 @@ repository trains translators for `hidden_states[:-1]`, not the final hidden
 state.
 
 The tuned lens is frozen. Only OmniQuant's normal LWC/LET parameters are updated.
+
+`--lensq_loss full_kl` preserves the original LensQ implementation:
+
+```text
+KL(full_vocab_teacher || full_vocab_student)
+```
+
+`--lensq_loss topk_kl` restricts the predictive constraint to the FP tuned-lens
+top-k tokens at that layer:
+
+```text
+KL(topk_teacher || topk_student), where top-k comes from TL_{i+1}(h_fp_out_i)
+```
+
+This is useful when the goal is to protect the important prediction trajectory
+instead of matching the full low-probability tail of the vocabulary.
+
+`--lensq_loss topk_ce` uses the same FP top-k teacher distribution, but compares
+it against the student's full-vocabulary probabilities. This is more directly
+aimed at preventing FP top-k tokens from being pushed down by outside tokens.
+
+`--lensq_token_weight confidence` weights token positions by the FP tuned-lens
+confidence:
+
+```text
+confidence = clamp(1 - entropy(TL_fp) / log(vocab), floor, 1) ** power
+```
+
+The weighted loss is normalized by the sum of token weights, so `lambda_i` keeps
+roughly the same scale while high-confidence positions receive more influence.
+
 By default, `lambda_i` is the constant value passed through `--lensq_lambda`,
 matching the first LensQ experiments. Passing `--lensq_lambda_schedule linear`
 makes `lambda_i` grow with layer depth inside the selected
@@ -113,6 +144,67 @@ hidden MSE similar, or only slightly worse
 
 If tuned-KL improves but PPL worsens, the lens loss is probably too strong or the
 50-step tuned lens is not reliable enough.
+
+## Targeted W4A4 designs
+
+After the first W4A4 all-layer test, the next variants focus LensQ on the layers
+where the diagnostic showed most harmful trajectory drift.
+
+Recommended OPT-1.3B local sweep:
+
+```powershell
+.\scripts\lensq\opt13b_w4a4_lensq_targeted.ps1
+```
+
+It runs:
+
+```text
+late-only full KL:
+  layers 16-22, lambda=0.02
+
+ramp full KL:
+  layers 8-22, lambda grows from 0.005 to 0.03
+
+late-only confidence-weighted top-k CE:
+  layers 16-22, lambda=0.02, topk=10, token_weight=confidence
+```
+
+After these runs finish, diagnose and summarize them with:
+
+```powershell
+.\scripts\lensq\opt13b_w4a4_lensq_targeted_diag.ps1
+```
+
+For Qwen2.5 server experiments:
+
+```bash
+bash scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh
+```
+
+The Qwen2.5 sweep uses proportionally later ranges: late-only is layers 18-26,
+and the ramp variant is layers 10-26.
+
+Or run one targeted configuration through the single-run script:
+
+```bash
+RUN_BASELINE=0 \
+LENSQ_LAMBDA=0.02 \
+LENSQ_START_LAYER=18 \
+LENSQ_END_LAYER=26 \
+LENSQ_LOSS=topk_ce \
+LENSQ_TOPK=10 \
+LENSQ_TOKEN_WEIGHT=confidence \
+LENSQ_TAG=late18-26-topkce10-conf-l002 \
+bash scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh
+```
+
+Run the matching Qwen trajectory diagnostic with the same tag:
+
+```bash
+RUN_OMNI_DIAG=0 \
+LENSQ_TAG=late18-26-topkce10-conf-l002 \
+bash scripts/lensq/qwen25_w4a4_trajectory_diag.sh
+```
 
 ## Depth-aware lambda schedule
 
