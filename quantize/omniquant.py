@@ -53,6 +53,46 @@ def _layer_hidden(output):
     return output[0] if isinstance(output, (tuple, list)) else output
 
 
+def _qwen_gqa_reduce_o_proj_act(act, qlayer):
+    attn = qlayer.self_attn
+    v_features = attn.v_proj.out_features
+    o_features = attn.o_proj.in_features
+    if act.numel() == v_features:
+        return act
+    if act.numel() != o_features:
+        return act
+
+    groups = getattr(attn, "num_key_value_groups", None)
+    head_dim = getattr(attn, "head_dim", None)
+    if groups is None or head_dim is None:
+        return act
+    if v_features * groups != o_features or v_features % head_dim != 0:
+        return act
+
+    kv_heads = v_features // head_dim
+    return act.view(kv_heads, groups, head_dim).amax(dim=1).reshape(-1)
+
+
+def _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, layer_idx, args, dev, dtype):
+    attn = qlayer.self_attn
+    if attn.v_proj.out_features == attn.o_proj.in_features:
+        return None, None
+
+    act_key = f"{layer_name_prefix}.{layer_idx}.self_attn.o_proj"
+    if act_key not in act_scales:
+        return None, None
+
+    act = act_scales[act_key].to(device=dev, dtype=dtype).clamp(min=1e-5)
+    act = _qwen_gqa_reduce_o_proj_act(act, qlayer)
+    if act.numel() != attn.v_proj.out_features:
+        return None, None
+
+    weight = attn.v_proj.weight.abs().max(dim=1)[0].clamp(min=1e-5)
+    scale = (act.pow(args.alpha) / weight.pow(1 - args.alpha)).clamp(min=1e-5)
+    shift = torch.zeros_like(scale)
+    return scale, shift
+
+
 def _lensq_enabled(args):
     return bool(getattr(args, "lensq", False) and getattr(args, "lensq_lambda", 0.0) > 0)
 
@@ -85,13 +125,16 @@ def _load_lensq_lens(model, args, dev, logger):
     lens.requires_grad_(False)
     if logger is not None:
         logger.info(
-            "Loaded frozen LensQ tuned lens from %s with lambda=%s, schedule=%s, lambda_min=%s, power=%s, positions=%s",
+            "Loaded frozen LensQ tuned lens from %s with lambda=%s, schedule=%s, lambda_min=%s, power=%s, positions=%s, loss=%s, topk=%s, token_weight=%s",
             lens_path,
             getattr(args, "lensq_lambda", 0.0),
             getattr(args, "lensq_lambda_schedule", "constant"),
             getattr(args, "lensq_lambda_min", 0.0),
             getattr(args, "lensq_lambda_power", 1.0),
             getattr(args, "lensq_positions", 0),
+            getattr(args, "lensq_loss", "full_kl"),
+            getattr(args, "lensq_topk", 10),
+            getattr(args, "lensq_token_weight", "none"),
         )
     return lens
 
@@ -135,12 +178,41 @@ def _lensq_lambda_for_block(args, block_idx, num_blocks, lens=None):
     return min_lambda + (max_lambda - min_lambda) * (progress ** power)
 
 
-def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, max_positions):
+def _lensq_confidence_weights(teacher_logits, args):
+    weight_mode = getattr(args, "lensq_token_weight", "none")
+    if weight_mode == "none":
+        return None
+    if weight_mode != "confidence":
+        raise ValueError(f"Unsupported LensQ token weighting: {weight_mode}")
+
+    teacher_logp = teacher_logits.log_softmax(dim=-1)
+    teacher_prob = teacher_logp.exp()
+    entropy = -(teacher_prob * teacher_logp).sum(dim=-1)
+    vocab_log = math.log(teacher_logits.shape[-1])
+    confidence = (1.0 - entropy / vocab_log).clamp(
+        min=float(getattr(args, "lensq_confidence_floor", 0.0)),
+        max=1.0,
+    )
+    power = float(getattr(args, "lensq_confidence_power", 1.0))
+    if power != 1.0:
+        confidence = confidence.pow(power)
+    return confidence.detach()
+
+
+def _lensq_weighted_mean(per_position_loss, weights):
+    if weights is None:
+        return per_position_loss.mean()
+    denom = weights.sum().clamp(min=1e-6)
+    return (per_position_loss * weights).sum() / denom
+
+
+def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, args):
     lens_idx = block_idx + 1
     if lens is None or lens_idx >= len(lens):
         return None
 
     total_positions = quant_out.shape[0] * quant_out.shape[1]
+    max_positions = int(getattr(args, "lensq_positions", 0))
     num_positions = min(max_positions, total_positions)
     if num_positions <= 0:
         return None
@@ -153,13 +225,40 @@ def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, max_positions):
         fp_flat = fp_flat.index_select(0, selected)
         quant_flat = quant_flat.index_select(0, selected)
 
+    loss_type = getattr(args, "lensq_loss", "full_kl")
     with torch.no_grad():
-        teacher_logp = lens(fp_flat, idx=lens_idx).float().log_softmax(dim=-1)
-    student_logp = lens(quant_flat, idx=lens_idx).float().log_softmax(dim=-1)
-    return torch.sum(
-        teacher_logp.exp() * (teacher_logp - student_logp),
-        dim=-1,
-    ).mean()
+        teacher_logits = lens(fp_flat, idx=lens_idx).float()
+        weights = _lensq_confidence_weights(teacher_logits, args)
+    student_logits = lens(quant_flat, idx=lens_idx).float()
+
+    if loss_type == "full_kl":
+        teacher_logp = teacher_logits.log_softmax(dim=-1)
+        student_logp = student_logits.log_softmax(dim=-1)
+        per_position_loss = torch.sum(
+            teacher_logp.exp() * (teacher_logp - student_logp),
+            dim=-1,
+        )
+    elif loss_type in {"topk_kl", "topk_ce"}:
+        topk = min(int(getattr(args, "lensq_topk", 10)), teacher_logits.shape[-1])
+        _, teacher_topk_idx = teacher_logits.topk(topk, dim=-1)
+        teacher_topk_logits = teacher_logits.gather(dim=-1, index=teacher_topk_idx)
+        teacher_logp = teacher_topk_logits.log_softmax(dim=-1)
+        if loss_type == "topk_kl":
+            student_topk_logits = student_logits.gather(dim=-1, index=teacher_topk_idx)
+            student_logp = student_topk_logits.log_softmax(dim=-1)
+        else:
+            student_logp = student_logits.log_softmax(dim=-1).gather(
+                dim=-1,
+                index=teacher_topk_idx,
+            )
+        per_position_loss = torch.sum(
+            teacher_logp.exp() * (teacher_logp - student_logp),
+            dim=-1,
+        )
+    else:
+        raise ValueError(f"Unsupported LensQ loss: {loss_type}")
+
+    return _lensq_weighted_mean(per_position_loss, weights)
 
 def omniquant(
     lm,
@@ -177,6 +276,7 @@ def omniquant(
     use_cache = model.config.use_cache
     model.config.use_cache = False
     is_llama = False
+    is_qwen = _is_qwen_model(args)
     if "llama" in args.net.lower():
         is_llama = True
         layers = model.model.layers
@@ -189,7 +289,7 @@ def omniquant(
             "up_proj":"fc1"
         }
         layer_name_prefix = "model.layers"
-    elif _is_qwen_model(args):
+    elif is_qwen:
         is_llama = True
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
@@ -254,6 +354,8 @@ def omniquant(
             super().__init__()
             self.module = module
             self.is_llama = False
+            if hasattr(module, "attention_type"):
+                self.attention_type = module.attention_type
 
         def forward(self, inp, **kwargs):
             inps[cache["i"]] = inp
@@ -278,7 +380,7 @@ def omniquant(
     # move embedding layer and first layer to cpu
     layers[0] = layers[0].module
     layers[0] = layers[0].cpu()
-    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or _is_qwen_model(args):
+    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or is_qwen:
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
         if hasattr(model.model, "rotary_emb"):
@@ -374,10 +476,16 @@ def omniquant(
             use_shift = False                   # deactivate channel-wise shifting for llama model and weight-only quantization
         if args.let:
             # init channel-wise scaling and shift
-            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(layer.self_attn.q_proj.out_features,device=dev, dtype=dtype)))
+            qkt_features = qlayer.self_attn.q_proj.out_features
+            if is_qwen and qlayer.self_attn.q_proj.out_features != qlayer.self_attn.k_proj.out_features:
+                qkt_features = qlayer.self_attn.k_proj.out_features
+            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(qkt_features,device=dev, dtype=dtype)))
+            is_qwen_gqa = is_qwen and qlayer.self_attn.v_proj.out_features != qlayer.self_attn.o_proj.in_features
             for name,module in qlayer.named_modules():
                 if isinstance(module, QuantLinear):
                     for key in pairs.keys():
+                        if is_qwen_gqa and key == "o_proj":
+                            continue
                         if key in name:
                             act = act_scales[f"{layer_name_prefix}.{i}.{name}"].to(device=dev, dtype=dtype).clamp(min=1e-5)
                             weight = module.weight.abs().max(dim=0)[0].clamp(min=1e-5)
@@ -388,6 +496,11 @@ def omniquant(
                                 shift = torch.zeros_like(scale)
                             qlayer.register_parameter(f"{pairs[key]}_smooth_shift",torch.nn.Parameter(shift))
                             qlayer.register_parameter(f"{pairs[key]}_smooth_scale",torch.nn.Parameter(scale))
+            if is_qwen_gqa:
+                scale, shift = _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, i, args, dev, dtype)
+                if scale is not None:
+                    qlayer.register_parameter("out_smooth_shift", torch.nn.Parameter(shift))
+                    qlayer.register_parameter("out_smooth_scale", torch.nn.Parameter(scale))
                                 
         if args.resume:
             qlayer.load_state_dict(omni_parameters[i], strict=False)
@@ -430,7 +543,7 @@ def omniquant(
                                 fp_inps[index:index+args.batch_size,],
                                 quant_out,
                                 i,
-                                args.lensq_positions,
+                                args,
                             )
                             if lensq_loss is not None:
                                 loss = loss + lensq_weight * lensq_loss
@@ -452,7 +565,11 @@ def omniquant(
                 lensq_msg = ""
                 if lensq_loss_list:
                     lensq_loss_mean = torch.stack(lensq_loss_list).mean()
-                    lensq_msg = f" mse_loss:{mse_loss_mean} lensq_kl:{lensq_loss_mean} lensq_lambda:{lensq_weight}"
+                    lensq_msg = (
+                        f" mse_loss:{mse_loss_mean} lensq_kl:{lensq_loss_mean}"
+                        f" lensq_lambda:{lensq_weight} lensq_loss:{getattr(args, 'lensq_loss', 'full_kl')}"
+                        f" lensq_token_weight:{getattr(args, 'lensq_token_weight', 'none')}"
+                    )
                 logger.info(f"layer {i} iter {epochs} loss:{loss_mean}{lensq_msg} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
             clear_temp_variable(qlayer)
             del optimizer
@@ -511,4 +628,5 @@ def omniquant(
     gc.collect()                    
     model.config.use_cache = use_cache
     return model
+
 
