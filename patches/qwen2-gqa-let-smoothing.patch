@@ -1,0 +1,309 @@
+From 1d4856b49ed2acba5c4adc7f738f72ca3266db72 Mon Sep 17 00:00:00 2001
+From: guzhi <guzhi9904@gmail.com>
+Date: Fri, 31 Jul 2026 00:50:14 +0800
+Subject: [PATCH] Fix Qwen2 GQA LET smoothing
+
+
+diff --git a/quantize/omniquant.py b/quantize/omniquant.py
+index a5ff5a4..9204e8a 100644
+--- a/quantize/omniquant.py
++++ b/quantize/omniquant.py
+@@ -53,6 +53,46 @@ def _layer_hidden(output):
+     return output[0] if isinstance(output, (tuple, list)) else output
+ 
+ 
++def _qwen_gqa_reduce_o_proj_act(act, qlayer):
++    attn = qlayer.self_attn
++    v_features = attn.v_proj.out_features
++    o_features = attn.o_proj.in_features
++    if act.numel() == v_features:
++        return act
++    if act.numel() != o_features:
++        return act
++
++    groups = getattr(attn, "num_key_value_groups", None)
++    head_dim = getattr(attn, "head_dim", None)
++    if groups is None or head_dim is None:
++        return act
++    if v_features * groups != o_features or v_features % head_dim != 0:
++        return act
++
++    kv_heads = v_features // head_dim
++    return act.view(kv_heads, groups, head_dim).amax(dim=1).reshape(-1)
++
++
++def _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, layer_idx, args, dev, dtype):
++    attn = qlayer.self_attn
++    if attn.v_proj.out_features == attn.o_proj.in_features:
++        return None, None
++
++    act_key = f"{layer_name_prefix}.{layer_idx}.self_attn.o_proj"
++    if act_key not in act_scales:
++        return None, None
++
++    act = act_scales[act_key].to(device=dev, dtype=dtype).clamp(min=1e-5)
++    act = _qwen_gqa_reduce_o_proj_act(act, qlayer)
++    if act.numel() != attn.v_proj.out_features:
++        return None, None
++
++    weight = attn.v_proj.weight.abs().max(dim=1)[0].clamp(min=1e-5)
++    scale = (act.pow(args.alpha) / weight.pow(1 - args.alpha)).clamp(min=1e-5)
++    shift = torch.zeros_like(scale)
++    return scale, shift
++
++
+ def _lensq_enabled(args):
+     return bool(getattr(args, "lensq", False) and getattr(args, "lensq_lambda", 0.0) > 0)
+ 
+@@ -236,6 +276,7 @@ def omniquant(
+     use_cache = model.config.use_cache
+     model.config.use_cache = False
+     is_llama = False
++    is_qwen = _is_qwen_model(args)
+     if "llama" in args.net.lower():
+         is_llama = True
+         layers = model.model.layers
+@@ -248,7 +289,7 @@ def omniquant(
+             "up_proj":"fc1"
+         }
+         layer_name_prefix = "model.layers"
+-    elif _is_qwen_model(args):
++    elif is_qwen:
+         is_llama = True
+         layers = model.model.layers
+         model.model.embed_tokens = model.model.embed_tokens.to(dev)
+@@ -313,6 +354,8 @@ def omniquant(
+             super().__init__()
+             self.module = module
+             self.is_llama = False
++            if hasattr(module, "attention_type"):
++                self.attention_type = module.attention_type
+ 
+         def forward(self, inp, **kwargs):
+             inps[cache["i"]] = inp
+@@ -337,7 +380,7 @@ def omniquant(
+     # move embedding layer and first layer to cpu
+     layers[0] = layers[0].module
+     layers[0] = layers[0].cpu()
+-    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or _is_qwen_model(args):
++    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or is_qwen:
+         model.model.embed_tokens = model.model.embed_tokens.cpu()
+         model.model.norm = model.model.norm.cpu()
+         if hasattr(model.model, "rotary_emb"):
+@@ -433,10 +476,16 @@ def omniquant(
+             use_shift = False                   # deactivate channel-wise shifting for llama model and weight-only quantization
+         if args.let:
+             # init channel-wise scaling and shift
+-            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(layer.self_attn.q_proj.out_features,device=dev, dtype=dtype)))
++            qkt_features = qlayer.self_attn.q_proj.out_features
++            if is_qwen and qlayer.self_attn.q_proj.out_features != qlayer.self_attn.k_proj.out_features:
++                qkt_features = qlayer.self_attn.k_proj.out_features
++            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(qkt_features,device=dev, dtype=dtype)))
++            is_qwen_gqa = is_qwen and qlayer.self_attn.v_proj.out_features != qlayer.self_attn.o_proj.in_features
+             for name,module in qlayer.named_modules():
+                 if isinstance(module, QuantLinear):
+                     for key in pairs.keys():
++                        if is_qwen_gqa and key == "o_proj":
++                            continue
+                         if key in name:
+                             act = act_scales[f"{layer_name_prefix}.{i}.{name}"].to(device=dev, dtype=dtype).clamp(min=1e-5)
+                             weight = module.weight.abs().max(dim=0)[0].clamp(min=1e-5)
+@@ -447,6 +496,11 @@ def omniquant(
+                                 shift = torch.zeros_like(scale)
+                             qlayer.register_parameter(f"{pairs[key]}_smooth_shift",torch.nn.Parameter(shift))
+                             qlayer.register_parameter(f"{pairs[key]}_smooth_scale",torch.nn.Parameter(scale))
++            if is_qwen_gqa:
++                scale, shift = _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, i, args, dev, dtype)
++                if scale is not None:
++                    qlayer.register_parameter("out_smooth_shift", torch.nn.Parameter(shift))
++                    qlayer.register_parameter("out_smooth_scale", torch.nn.Parameter(scale))
+                                 
+         if args.resume:
+             qlayer.load_state_dict(omni_parameters[i], strict=False)
+diff --git a/quantize/utils.py b/quantize/utils.py
+index b518d81..8a5ca32 100644
+--- a/quantize/utils.py
++++ b/quantize/utils.py
+@@ -59,7 +59,142 @@ def truncate_number(number, threshold=1e-2):
+     # avoid overflow with AMP training
+     return TruncateFunction.apply(number, threshold)     
+ 
++
++def _smooth_fc_fc_supported(fc1, fc2, scales):
++    scale_size = scales.numel()
++    return (
++        getattr(fc1, "out_features", None) == scale_size
++        and getattr(fc2, "in_features", None) == scale_size
++    )
++
++
++def _smooth_q_k_supported(q_proj, k_proj, scales):
++    scale_size = scales.numel()
++    return (
++        getattr(q_proj, "out_features", None) == scale_size
++        and getattr(k_proj, "out_features", None) == scale_size
++    )
++
++
++def _repeat_kv_scales_for_gqa(attn, scales, target_features):
++    if scales.numel() == target_features:
++        return scales
++
++    num_groups = getattr(attn, "num_key_value_groups", None)
++    head_dim = getattr(attn, "head_dim", None)
++    if num_groups is None or head_dim is None:
++        return None
++    if scales.numel() % head_dim != 0:
++        return None
++    num_kv_heads = scales.numel() // head_dim
++    if num_kv_heads * num_groups * head_dim != target_features:
++        return None
++    return scales.view(num_kv_heads, head_dim).repeat_interleave(num_groups, dim=0).reshape(-1)
++
++
++def smooth_q_k_temporary_auto(attn, scales):
++    q_proj = attn.q_proj
++    k_proj = attn.k_proj
++    if _smooth_q_k_supported(q_proj, k_proj, scales):
++        smooth_q_k_temporary(q_proj, k_proj, scales)
++        return
++
++    q_scales = _repeat_kv_scales_for_gqa(attn, scales, q_proj.out_features)
++    if q_scales is None or k_proj.out_features != scales.numel():
++        return
++
++    q_proj.use_temporary_parameter = True
++    k_proj.use_temporary_parameter = True
++    q_proj.temp_weight = q_proj.temp_weight / q_scales.view(-1, 1)
++    q_proj.temp_bias = q_proj.temp_bias / q_scales.view(-1)
++    k_proj.temp_weight = k_proj.temp_weight * scales.view(-1, 1)
++    k_proj.temp_bias = k_proj.temp_bias * scales.view(-1)
++
++
++def smooth_q_k_inplace_auto(attn, scales):
++    q_proj = attn.q_proj
++    k_proj = attn.k_proj
++    if _smooth_q_k_supported(q_proj, k_proj, scales):
++        smooth_q_k_inplace(q_proj, k_proj, scales)
++        return
++
++    q_scales = _repeat_kv_scales_for_gqa(attn, scales, q_proj.out_features)
++    if q_scales is None or k_proj.out_features != scales.numel():
++        return
++
++    q_proj.use_temporary_parameter = False
++    k_proj.use_temporary_parameter = False
++    q_proj.weight.div_(q_scales.view(-1, 1))
++    q_proj.bias.div_(q_scales.view(-1))
++    k_proj.weight.mul_(scales.view(-1, 1))
++    k_proj.bias.mul_(scales.view(-1))
++
++
++def smooth_v_o_temporary_auto(attn, scales, shifts=None):
++    v_proj = attn.v_proj
++    o_proj = attn.o_proj
++    if _smooth_fc_fc_supported(v_proj, o_proj, scales):
++        smooth_fc_fc_temporary(v_proj, o_proj, scales, shifts)
++        return
++
++    o_scales = _repeat_kv_scales_for_gqa(attn, scales, o_proj.in_features)
++    if o_scales is None or v_proj.out_features != scales.numel():
++        return
++
++    if shifts is None:
++        shifts = torch.zeros_like(scales)
++    o_shifts = _repeat_kv_scales_for_gqa(attn, shifts, o_proj.in_features)
++    if o_shifts is None:
++        return
++
++    v_proj.use_temporary_parameter = True
++    o_proj.use_temporary_parameter = True
++    if hasattr(v_proj, "temp_weight"):
++        v_proj.temp_bias = (v_proj.temp_bias - shifts) / scales.view(-1)
++        v_proj.temp_weight = v_proj.temp_weight / scales.view(-1, 1)
++    else:
++        v_proj.temp_bias = v_proj.bias / scales.view(-1)
++        v_proj.temp_weight = v_proj.weight / scales.view(-1, 1)
++
++    if hasattr(o_proj, "bias") and o_proj.bias is not None:
++        o_proj.temp_bias = o_proj.bias + o_proj.weight @ o_shifts
++    else:
++        o_proj.temp_bias = o_proj.weight @ o_shifts
++    o_proj.temp_weight = o_proj.weight * o_scales.view(1, -1)
++
++
++def smooth_v_o_inplace_auto(attn, scales, shifts=None):
++    v_proj = attn.v_proj
++    o_proj = attn.o_proj
++    if _smooth_fc_fc_supported(v_proj, o_proj, scales):
++        smooth_fc_fc_inplace(v_proj, o_proj, scales, shifts)
++        return
++
++    o_scales = _repeat_kv_scales_for_gqa(attn, scales, o_proj.in_features)
++    if o_scales is None or v_proj.out_features != scales.numel():
++        return
++
++    if shifts is None:
++        shifts = torch.zeros_like(scales)
++    o_shifts = _repeat_kv_scales_for_gqa(attn, shifts, o_proj.in_features)
++    if o_shifts is None:
++        return
++
++    v_proj.use_temporary_parameter = False
++    o_proj.use_temporary_parameter = False
++    v_proj.bias.sub_(shifts)
++    v_proj.bias.div_(scales.view(-1))
++    v_proj.weight.div_(scales.view(-1, 1))
++    if hasattr(o_proj, "bias") and o_proj.bias is not None:
++        o_proj.bias.add_(o_proj.weight @ o_shifts)
++    else:
++        del o_proj.bias
++        o_proj.register_buffer("bias", o_proj.weight @ o_shifts)
++    o_proj.weight.mul_(o_scales.view(1, -1))
++
++
+ def smooth_and_quant_temporary(model, args, isllama):
++    clear_temp_variable(model)
+     if args.let:
+         with torch.no_grad():
+             for name, module in model.named_parameters():
+@@ -70,10 +205,10 @@ def smooth_and_quant_temporary(model, args, isllama):
+                                     model.qkv_smooth_scale,model.qkv_smooth_shift)
+             smooth_ln_fcs_temporary(model.post_attention_layernorm,[model.mlp.up_proj,model.mlp.gate_proj],
+                                     model.fc1_smooth_scale,model.fc1_smooth_shift)
+-            smooth_fc_fc_temporary(model.self_attn.v_proj,model.self_attn.o_proj,
+-                                model.out_smooth_scale, model.out_smooth_shift)
+-            smooth_q_k_temporary(model.self_attn.q_proj, model.self_attn.k_proj,
+-                                model.qkt_smooth_scale)
++            if hasattr(model, "out_smooth_scale"):
++                smooth_v_o_temporary_auto(model.self_attn, model.out_smooth_scale, model.out_smooth_shift)
++            if hasattr(model, "qkt_smooth_scale"):
++                smooth_q_k_temporary_auto(model.self_attn, model.qkt_smooth_scale)
+             model.mlp.down_proj.temp_weight = model.mlp.down_proj.weight
+         else:
+             smooth_ln_fcs_temporary(model.self_attn_layer_norm,[model.self_attn.q_proj, model.self_attn.k_proj, model.self_attn.v_proj],
+@@ -119,8 +254,8 @@ def smooth_and_quant_inplace(model, args, isllama):
+                                     model.qkv_smooth_scale,model.qkv_smooth_shift)
+             smooth_ln_fcs_inplace(model.post_attention_layernorm,[model.mlp.up_proj,model.mlp.gate_proj],
+                                     model.fc1_smooth_scale,model.fc1_smooth_shift)
+-            smooth_fc_fc_inplace(model.self_attn.v_proj,model.self_attn.o_proj,
+-                                model.out_smooth_scale, model.out_smooth_shift)
++            if hasattr(model, "out_smooth_scale"):
++                smooth_v_o_inplace_auto(model.self_attn, model.out_smooth_scale, model.out_smooth_shift)
+         else: # opt
+             smooth_ln_fcs_inplace(model.self_attn_layer_norm,[model.self_attn.q_proj, model.self_attn.k_proj, model.self_attn.v_proj],
+                                     model.qkv_smooth_scale,model.qkv_smooth_shift)
+@@ -128,8 +263,8 @@ def smooth_and_quant_inplace(model, args, isllama):
+                                     model.fc1_smooth_scale,model.fc1_smooth_shift)
+             smooth_fc_fc_inplace(model.self_attn.v_proj,model.self_attn.out_proj,
+                                 model.out_smooth_scale, model.out_smooth_shift)
+-        smooth_q_k_inplace(model.self_attn.q_proj, model.self_attn.k_proj,
+-                            model.qkt_smooth_scale)
++        if hasattr(model, "qkt_smooth_scale"):
++            smooth_q_k_inplace_auto(model.self_attn, model.qkt_smooth_scale)
+     for name, module in model.named_modules():
+         if isinstance(module, QuantLinear):
+             module.weight = module.weight_quantizer(module.weight)
+-- 
+2.51.0.windows.1
+
