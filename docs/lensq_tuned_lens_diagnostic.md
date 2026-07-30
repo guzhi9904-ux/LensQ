@@ -23,6 +23,19 @@ For each tuned-lens layer boundary, `scripts/lensq/lens_diagnostic.py` reports:
 It also reports `final_*` metrics on the normal final logits. Final logits are
 an end-to-end sanity check; lens metrics are the layer-wise diagnostic.
 
+Passing `--save_trajectories` additionally records per-token trajectory drift:
+
+- `trajectory_summary.json`: first-divergence histograms and CE groups
+- `trajectory_first_divergence.csv`: one row per sampled token
+- `trajectory_layer_stats.csv`: top-1 agreement, top-k keep rate, rank, KL
+- `trajectory_records.jsonl`: saved full layer-by-layer token predictions
+- `trajectory_top1_agreement.png`: top-1 agreement heatmap when `--plot` is used
+
+The most useful robust trajectory signal is usually not top-1 divergence alone.
+Use `FP top-1 in target top-k`, `FP top-1 rank in target`, and the final CE gap
+between dropped and non-dropped tokens to decide whether trajectory drift is
+harmful.
+
 Layer indexing follows the tuned-lens repository convention:
 
 - layer `0` is the embedding output before block 0
@@ -89,6 +102,16 @@ python scripts/lensq/lens_diagnostic.py `
   --wbits 4 --abits 16 `
   --tuned_lens_path "log\tuned_lens\opt-1.3b" `
   --output_dir log\lensq_diag\opt-1.3b\rtn_w4a16_tuned
+```
+
+To save first-divergence records, add:
+
+```powershell
+  --save_trajectories `
+  --trajectory_lens tuned `
+  --trajectory_topk 10 `
+  --trajectory_kl_threshold 0.5 `
+  --trajectory_max_records 128
 ```
 
 One lightweight tuned-lens training command for pipeline validation is:

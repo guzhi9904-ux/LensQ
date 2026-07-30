@@ -3,12 +3,14 @@ import torch.nn as nn
 from models.int_llama_layer import QuantLlamaDecoderLayer
 from models.int_opt_layer import QuantOPTDecoderLayer
 from models.int_falcon_layer import QuantFalconDecoderLayer
+from models.int_qwen2_layer import QuantQwen2DecoderLayer
 from quantize.int_linear import QuantLinear
 from contextlib import nullcontext
 import copy
 import math
 import utils
 import os
+import sys
 import pdb
 import gc
 from quantize.utils import let_parameters, lwc_parameters, get_omni_parameters,\
@@ -39,6 +41,126 @@ def add_new_module(name, original_module, added_module):
     else:
         setattr(original_module, name, added_module)     
 
+
+def _is_qwen_model(args):
+    net = getattr(args, "net", "") or ""
+    model = getattr(args, "model", "") or ""
+    text = f"{net} {model}".lower()
+    return "qwen" in text
+
+
+def _layer_hidden(output):
+    return output[0] if isinstance(output, (tuple, list)) else output
+
+
+def _lensq_enabled(args):
+    return bool(getattr(args, "lensq", False) and getattr(args, "lensq_lambda", 0.0) > 0)
+
+
+def _load_lensq_lens(model, args, dev, logger):
+    if not _lensq_enabled(args):
+        return None
+
+    lens_path = getattr(args, "lensq_tuned_lens_path", None)
+    if lens_path is None:
+        raise ValueError("--lensq requires --lensq_tuned_lens_path")
+
+    lens_repo = getattr(args, "lensq_tuned_lens_repo", None)
+    if lens_repo:
+        lens_repo = os.path.abspath(lens_repo)
+        if os.path.exists(lens_repo) and lens_repo not in sys.path:
+            sys.path.insert(0, lens_repo)
+
+    try:
+        from tuned_lens.nn.lenses import TunedLens
+    except Exception as exc:
+        raise ImportError(
+            "Failed to import tuned_lens. Set --lensq_tuned_lens_repo to the "
+            "local tuned-lens repository or install tuned-lens in this environment."
+        ) from exc
+
+    lens = TunedLens.from_model_and_pretrained(model, lens_path, map_location=dev)
+    lens = lens.to(dev)
+    lens.eval()
+    lens.requires_grad_(False)
+    if logger is not None:
+        logger.info(
+            "Loaded frozen LensQ tuned lens from %s with lambda=%s, schedule=%s, lambda_min=%s, power=%s, positions=%s",
+            lens_path,
+            getattr(args, "lensq_lambda", 0.0),
+            getattr(args, "lensq_lambda_schedule", "constant"),
+            getattr(args, "lensq_lambda_min", 0.0),
+            getattr(args, "lensq_lambda_power", 1.0),
+            getattr(args, "lensq_positions", 0),
+        )
+    return lens
+
+
+def _use_lensq_for_block(args, block_idx):
+    start = getattr(args, "lensq_start_layer", 0)
+    end = getattr(args, "lensq_end_layer", -1)
+    if block_idx < start:
+        return False
+    if end >= 0 and block_idx > end:
+        return False
+    return True
+
+
+def _lensq_lambda_for_block(args, block_idx, num_blocks, lens=None):
+    if not _use_lensq_for_block(args, block_idx):
+        return 0.0
+
+    max_lambda = float(getattr(args, "lensq_lambda", 0.0))
+    schedule = getattr(args, "lensq_lambda_schedule", "constant")
+    if schedule == "constant":
+        return max_lambda
+
+    start = int(getattr(args, "lensq_start_layer", 0))
+    end = int(getattr(args, "lensq_end_layer", -1))
+    if end < 0:
+        end = num_blocks - 1
+        if lens is not None:
+            end = min(end, len(lens) - 2)
+
+    if block_idx > end:
+        return 0.0
+    if end <= start:
+        progress = 1.0
+    else:
+        progress = (block_idx - start) / (end - start)
+        progress = min(max(progress, 0.0), 1.0)
+
+    power = float(getattr(args, "lensq_lambda_power", 1.0))
+    min_lambda = float(getattr(args, "lensq_lambda_min", 0.0))
+    return min_lambda + (max_lambda - min_lambda) * (progress ** power)
+
+
+def _lensq_kl_loss(lens, fp_out, quant_out, block_idx, max_positions):
+    lens_idx = block_idx + 1
+    if lens is None or lens_idx >= len(lens):
+        return None
+
+    total_positions = quant_out.shape[0] * quant_out.shape[1]
+    num_positions = min(max_positions, total_positions)
+    if num_positions <= 0:
+        return None
+
+    fp_flat = fp_out.reshape(total_positions, fp_out.shape[-1])
+    quant_flat = quant_out.reshape(total_positions, quant_out.shape[-1])
+
+    if num_positions < total_positions:
+        selected = torch.randperm(total_positions, device=quant_out.device)[:num_positions]
+        fp_flat = fp_flat.index_select(0, selected)
+        quant_flat = quant_flat.index_select(0, selected)
+
+    with torch.no_grad():
+        teacher_logp = lens(fp_flat, idx=lens_idx).float().log_softmax(dim=-1)
+    student_logp = lens(quant_flat, idx=lens_idx).float().log_softmax(dim=-1)
+    return torch.sum(
+        teacher_logp.exp() * (teacher_logp - student_logp),
+        dim=-1,
+    ).mean()
+
 def omniquant(
     lm,
     args,
@@ -61,6 +183,20 @@ def omniquant(
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
         model.model.norm = model.model.norm.to(dev)
         DecoderLayer = QuantLlamaDecoderLayer
+        pairs = {
+            "q_proj":"qkv",
+            "o_proj":"out",
+            "up_proj":"fc1"
+        }
+        layer_name_prefix = "model.layers"
+    elif _is_qwen_model(args):
+        is_llama = True
+        layers = model.model.layers
+        model.model.embed_tokens = model.model.embed_tokens.to(dev)
+        model.model.norm = model.model.norm.to(dev)
+        if hasattr(model.model, "rotary_emb"):
+            model.model.rotary_emb = model.model.rotary_emb.to(dev)
+        DecoderLayer = QuantQwen2DecoderLayer
         pairs = {
             "q_proj":"qkv",
             "o_proj":"out",
@@ -96,8 +232,9 @@ def omniquant(
         model.model.norm = model.model.norm.to(dev)
         layer_name_prefix = "model.layers"
     else:
-        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral now")
+        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral/qwen now")
     
+    lensq_lens = _load_lensq_lens(model, args, dev, logger)
     
     layers[0] = layers[0].to(dev)
     if args.deactive_amp and args.epochs>0:
@@ -141,9 +278,11 @@ def omniquant(
     # move embedding layer and first layer to cpu
     layers[0] = layers[0].module
     layers[0] = layers[0].cpu()
-    if "llama" in args.net.lower() or "mixtral" in args.net.lower():
+    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or _is_qwen_model(args):
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
+        if hasattr(model.model, "rotary_emb"):
+            model.model.rotary_emb = model.model.rotary_emb.cpu()
     elif "opt" in args.net.lower():
         model.model.decoder.embed_tokens = model.model.decoder.embed_tokens.cpu()
         model.model.decoder.embed_positions = model.model.decoder.embed_positions.cpu()
@@ -154,7 +293,7 @@ def omniquant(
     elif 'falcon' in args.model:
         model.transformer.word_embeddings =  model.transformer.word_embeddings.cpu()
     else:
-        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral now")
+        raise ValueError("Only support for opt/llama/Llama-2/falcon/mixtral/qwen now")
     torch.cuda.empty_cache()
 
     
@@ -212,9 +351,21 @@ def omniquant(
             with torch.no_grad():
                 with torch.cuda.amp.autocast():
                     for j in range(args.nsamples):
-                        fp_inps[j] = qlayer(fp_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
+                        fp_inps[j] = _layer_hidden(
+                            qlayer(
+                                fp_inps[j].unsqueeze(0),
+                                attention_mask=attention_mask,
+                                position_ids=position_ids,
+                            )
+                        )
                         if args.aug_loss:
-                            fp_inps_2[j] = qlayer(quant_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
+                            fp_inps_2[j] = _layer_hidden(
+                                qlayer(
+                                    quant_inps[j].unsqueeze(0),
+                                    attention_mask=attention_mask,
+                                    position_ids=position_ids,
+                                )
+                            )
         # init smooth parameters
         set_quant_state(qlayer, weight_quant=False, act_quant=True)  # weight will be manually quantized before forward
         qlayer.let = args.let
@@ -252,28 +403,57 @@ def omniquant(
             
             for epochs in range(args.epochs):
                 loss_list = []
+                mse_loss_list = []
+                lensq_loss_list = []
                 norm_list = []
                 for j in range(args.nsamples//args.batch_size):    
                     index = j * args.batch_size
                     # obtain output of quantization model
                     with traincast():
                         smooth_and_quant_temporary(qlayer, args, is_llama)
-                        quant_out = qlayer(quant_inps[index:index+args.batch_size,], attention_mask=attention_mask_batch,position_ids=position_ids)[0]
-                        loss = loss_func(fp_inps[index:index+args.batch_size,], quant_out)
+                        quant_out = _layer_hidden(
+                            qlayer(
+                                quant_inps[index:index+args.batch_size,],
+                                attention_mask=attention_mask_batch,
+                                position_ids=position_ids,
+                            )
+                        )
+                        mse_loss = loss_func(fp_inps[index:index+args.batch_size,], quant_out)
+                        loss = mse_loss
                         if args.aug_loss:
                             loss += loss_func(fp_inps_2[index:index+args.batch_size,], quant_out)
+                        lensq_loss = None
+                        lensq_weight = _lensq_lambda_for_block(args, i, len(layers), lensq_lens)
+                        if lensq_lens is not None and lensq_weight > 0:
+                            lensq_loss = _lensq_kl_loss(
+                                lensq_lens,
+                                fp_inps[index:index+args.batch_size,],
+                                quant_out,
+                                i,
+                                args.lensq_positions,
+                            )
+                            if lensq_loss is not None:
+                                loss = loss + lensq_weight * lensq_loss
                     if not math.isfinite(loss.item()):
                         logger.info("Loss is NAN, stopping training")
                         pdb.set_trace()
                         
                     loss_list.append(loss.detach().cpu())
+                    mse_loss_list.append(mse_loss.detach().cpu())
+                    if lensq_loss is not None:
+                        lensq_loss_list.append(lensq_loss.detach().cpu())
                     optimizer.zero_grad()
                     norm = loss_scaler(loss, optimizer,parameters= get_omni_parameters(qlayer, use_shift)).cpu()
                     norm_list.append(norm.data)
 
                 loss_mean = torch.stack(loss_list).mean()
+                mse_loss_mean = torch.stack(mse_loss_list).mean()
                 norm_mean = torch.stack(norm_list).mean()
-                logger.info(f"layer {i} iter {epochs} loss:{loss_mean} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
+                lensq_msg = ""
+                if lensq_loss_list:
+                    lensq_loss_mean = torch.stack(lensq_loss_list).mean()
+                    lensq_msg = f" mse_loss:{mse_loss_mean} lensq_kl:{lensq_loss_mean} lensq_lambda:{lensq_weight}"
+                logger.info(f"layer {i} iter {epochs} loss:{loss_mean}{lensq_msg} norm:{norm_mean} max memory_allocated {torch.cuda.max_memory_allocated(lm._device) / 1024**2} ")
             clear_temp_variable(qlayer)
             del optimizer
         if args.deactive_amp:
@@ -288,7 +468,13 @@ def omniquant(
                 # with torch.cuda.amp.autocast():
                 with traincast():
                     for j in range(args.nsamples):
-                        quant_inps[j] = qlayer(quant_inps[j].unsqueeze(0), attention_mask=attention_mask,position_ids=position_ids)[0]
+                        quant_inps[j] = _layer_hidden(
+                            qlayer(
+                                quant_inps[j].unsqueeze(0),
+                                attention_mask=attention_mask,
+                                position_ids=position_ids,
+                            )
+                        )
             register_scales_and_zeros(qlayer)
             layers[i] = qlayer.to("cpu")
             omni_parameters[i] = omni_state_dict(qlayer)

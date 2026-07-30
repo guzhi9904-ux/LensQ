@@ -9,7 +9,6 @@ from transformers import (
 import argparse
 import torch.nn as nn
 
-from datasets import load_dataset
 import functools
 from tqdm import tqdm
 from datautils import get_loaders
@@ -96,8 +95,10 @@ def get_act_shifts(model, dataloader, num_samples=128):
 
 
 
-def build_model_and_tokenizer(model_name):
+def build_model_and_tokenizer(model_name, attn_implementation="eager"):
     kwargs = {"torch_dtype": torch.float16, "device_map": "auto"}
+    if attn_implementation:
+        kwargs["attn_implementation"] = attn_implementation
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
     return model, tokenizer
@@ -106,6 +107,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', type=str,
                         default='/cpfs01/user/chenmengzhao/llama_quantization/llama-hf/llama-7b', help='model name')
+    parser.add_argument('--net', type=str, default=None,
+                        help='name used for output files; defaults to the model path basename')
     parser.add_argument('--scales-output-path', type=str, default='./act_scales/',
                         help='where to save the act scales')
     parser.add_argument('--shifts-output-path', type=str, default='./act_shifts/',
@@ -116,6 +119,13 @@ def parse_args():
     parser.add_argument('--num-samples', type=int, default=128)
     parser.add_argument('--seq-len', type=int, default=2048)
     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
+    parser.add_argument(
+        "--attn_implementation",
+        type=str,
+        default="eager",
+        choices=["eager", "sdpa", "flash_attention_2"],
+        help="attention implementation used when loading the HF model",
+    )
     args = parser.parse_args()
     return args
 
@@ -123,7 +133,7 @@ def parse_args():
 @torch.no_grad()
 def main():
     args = parse_args()
-    model, tokenizer = build_model_and_tokenizer(args.model)
+    model, tokenizer = build_model_and_tokenizer(args.model, args.attn_implementation)
     dataloader, _ = get_loaders(
     args.calib_dataset,
     nsamples=args.num_samples,
@@ -132,7 +142,7 @@ def main():
     seqlen=args.seq_len,
     )
     
-    args.net = args.model.split('/')[-1]
+    args.net = args.net or args.model.rstrip('/\\').split('/')[-1]
     act_scales = get_act_scales(model, dataloader,args.num_samples)
     save_path = os.path.join(args.scales_output_path,f'{args.net}.pt')
     os.makedirs(os.path.dirname(save_path), exist_ok=True)

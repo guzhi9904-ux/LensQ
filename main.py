@@ -48,6 +48,18 @@ net_choices = [
 ]
 
 
+def is_qwen_model(args):
+    net = getattr(args, "net", "") or ""
+    model = getattr(args, "model", "") or ""
+    return "qwen" in f"{net} {model}".lower()
+
+
+def is_llama_like_model(args):
+    net = getattr(args, "net", "") or ""
+    net = net.lower()
+    return "llama" in net or "mixtral" in net or is_qwen_model(args)
+
+
 @torch.no_grad()
 def evaluate(lm, args, logger):
     results = {}
@@ -63,7 +75,7 @@ def evaluate(lm, args, logger):
             lm.model.model.decoder.final_layer_norm.to(output_device)
             lm.model.lm_head.to(output_device)
 
-        elif "llama" in args.net.lower() or "mixtral" in args.net.lower():
+        elif is_llama_like_model(args):
             map_layers_to_multi_gpus(lm.model.model.layers)
             input_device = lm.model.model.layers[0].device
             output_device = lm.model.model.layers[-1].device
@@ -84,7 +96,7 @@ def evaluate(lm, args, logger):
     else:
         if "opt" in args.net.lower():
             lm.model.model.decoder = lm.model.model.decoder.to(lm.device)
-        elif "llama" in args.net.lower() or "mixtral" in args.net.lower():
+        elif is_llama_like_model(args):
             lm.model = lm.model.to(lm.device)
         elif "falcon" in args.net.lower():
             lm.model.transformer = lm.model.transformer.to(lm.device)
@@ -123,7 +135,7 @@ def evaluate(lm, args, logger):
                 batch = testenc[:, (i * lm.seqlen) : ((i + 1) * lm.seqlen)].to(lm.device)
                 if "opt" in args.net.lower():
                     outputs = lm.model.model.decoder(batch)
-                elif "llama" in args.net.lower() or "mixtral" in args.net.lower():
+                elif is_llama_like_model(args):
                     outputs = lm.model.model(batch)
                 elif "falcon" in args.model:
                     outputs = lm.model.transformer(batch)
@@ -224,6 +236,16 @@ def main():
     parser.add_argument("--let",default=False, action="store_true",help="activate learnable equivalent transformation")
     parser.add_argument("--lwc",default=False, action="store_true",help="activate learnable weight clipping")
     parser.add_argument("--aug_loss", default=False, action="store_true", help="calculate additional loss with same input")
+    parser.add_argument("--lensq", default=False, action="store_true", help="activate frozen tuned-lens KL auxiliary loss")
+    parser.add_argument("--lensq_lambda", type=float, default=0.0, help="weight of the tuned-lens KL auxiliary loss")
+    parser.add_argument("--lensq_tuned_lens_path", type=str, default=None, help="path to trained tuned-lens directory")
+    parser.add_argument("--lensq_tuned_lens_repo", type=str, default="../tuned-lens", help="path to local tuned-lens repo for imports")
+    parser.add_argument("--lensq_positions", type=int, default=64, help="token positions sampled per batch for tuned-lens KL")
+    parser.add_argument("--lensq_start_layer", type=int, default=0, help="first transformer block index to apply LensQ loss")
+    parser.add_argument("--lensq_end_layer", type=int, default=-1, help="last transformer block index to apply LensQ loss; -1 means all available")
+    parser.add_argument("--lensq_lambda_schedule", type=str, default="constant", choices=["constant", "linear"], help="layer-wise LensQ lambda schedule")
+    parser.add_argument("--lensq_lambda_min", type=float, default=0.0, help="minimum LensQ lambda for non-constant schedules")
+    parser.add_argument("--lensq_lambda_power", type=float, default=1.0, help="power applied to the normalized layer depth for linear LensQ schedule")
     parser.add_argument("--symmetric",default=False, action="store_true", help="symmetric quantization")
     parser.add_argument("--disable_zero_point",default=False, action="store_true", help="quantization without zero_point")
     parser.add_argument("--a_dynamic_method", type=str, default="per_token", choices=["per_token"])
@@ -237,7 +259,7 @@ def main():
         choices=["eager", "sdpa", "flash_attention_2"],
         help="attention implementation that the model works with",
     )
-    parser.add_argument("--net", type=str, default=None, choices=net_choices)
+    parser.add_argument("--net", type=str, default=None)
     parser.add_argument("--act-scales", type=str, default=None)
     parser.add_argument("--act-shifts", type=str, default=None)
 
@@ -250,6 +272,22 @@ def main():
     # check
     if args.epochs > 0:
         assert args.lwc or args.let
+    args.lensq = args.lensq or args.lensq_lambda > 0
+    if args.lensq:
+        if args.epochs <= 0:
+            parser.error("--lensq requires --epochs > 0")
+        if args.lensq_lambda <= 0:
+            parser.error("--lensq requires --lensq_lambda > 0")
+        if args.lensq_tuned_lens_path is None:
+            parser.error("--lensq requires --lensq_tuned_lens_path")
+        if args.lensq_positions <= 0:
+            parser.error("--lensq_positions must be > 0")
+        if args.lensq_lambda_min < 0:
+            parser.error("--lensq_lambda_min must be >= 0")
+        if args.lensq_lambda_min > args.lensq_lambda:
+            parser.error("--lensq_lambda_min must be <= --lensq_lambda")
+        if args.lensq_lambda_power <= 0:
+            parser.error("--lensq_lambda_power must be > 0")
         
     if (args.wbits<16 and args.wbits>=8) or (args.abits<16 and args.abits>=8):
         args.deactive_amp = True
