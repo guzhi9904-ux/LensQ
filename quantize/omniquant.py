@@ -53,6 +53,46 @@ def _layer_hidden(output):
     return output[0] if isinstance(output, (tuple, list)) else output
 
 
+def _qwen_gqa_reduce_o_proj_act(act, qlayer):
+    attn = qlayer.self_attn
+    v_features = attn.v_proj.out_features
+    o_features = attn.o_proj.in_features
+    if act.numel() == v_features:
+        return act
+    if act.numel() != o_features:
+        return act
+
+    groups = getattr(attn, "num_key_value_groups", None)
+    head_dim = getattr(attn, "head_dim", None)
+    if groups is None or head_dim is None:
+        return act
+    if v_features * groups != o_features or v_features % head_dim != 0:
+        return act
+
+    kv_heads = v_features // head_dim
+    return act.view(kv_heads, groups, head_dim).amax(dim=1).reshape(-1)
+
+
+def _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, layer_idx, args, dev, dtype):
+    attn = qlayer.self_attn
+    if attn.v_proj.out_features == attn.o_proj.in_features:
+        return None, None
+
+    act_key = f"{layer_name_prefix}.{layer_idx}.self_attn.o_proj"
+    if act_key not in act_scales:
+        return None, None
+
+    act = act_scales[act_key].to(device=dev, dtype=dtype).clamp(min=1e-5)
+    act = _qwen_gqa_reduce_o_proj_act(act, qlayer)
+    if act.numel() != attn.v_proj.out_features:
+        return None, None
+
+    weight = attn.v_proj.weight.abs().max(dim=1)[0].clamp(min=1e-5)
+    scale = (act.pow(args.alpha) / weight.pow(1 - args.alpha)).clamp(min=1e-5)
+    shift = torch.zeros_like(scale)
+    return scale, shift
+
+
 def _lensq_enabled(args):
     return bool(getattr(args, "lensq", False) and getattr(args, "lensq_lambda", 0.0) > 0)
 
@@ -236,6 +276,7 @@ def omniquant(
     use_cache = model.config.use_cache
     model.config.use_cache = False
     is_llama = False
+    is_qwen = _is_qwen_model(args)
     if "llama" in args.net.lower():
         is_llama = True
         layers = model.model.layers
@@ -248,7 +289,7 @@ def omniquant(
             "up_proj":"fc1"
         }
         layer_name_prefix = "model.layers"
-    elif _is_qwen_model(args):
+    elif is_qwen:
         is_llama = True
         layers = model.model.layers
         model.model.embed_tokens = model.model.embed_tokens.to(dev)
@@ -313,6 +354,8 @@ def omniquant(
             super().__init__()
             self.module = module
             self.is_llama = False
+            if hasattr(module, "attention_type"):
+                self.attention_type = module.attention_type
 
         def forward(self, inp, **kwargs):
             inps[cache["i"]] = inp
@@ -337,7 +380,7 @@ def omniquant(
     # move embedding layer and first layer to cpu
     layers[0] = layers[0].module
     layers[0] = layers[0].cpu()
-    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or _is_qwen_model(args):
+    if "llama" in args.net.lower() or "mixtral" in args.net.lower() or is_qwen:
         model.model.embed_tokens = model.model.embed_tokens.cpu()
         model.model.norm = model.model.norm.cpu()
         if hasattr(model.model, "rotary_emb"):
@@ -433,10 +476,16 @@ def omniquant(
             use_shift = False                   # deactivate channel-wise shifting for llama model and weight-only quantization
         if args.let:
             # init channel-wise scaling and shift
-            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(layer.self_attn.q_proj.out_features,device=dev, dtype=dtype)))
+            qkt_features = qlayer.self_attn.q_proj.out_features
+            if is_qwen and qlayer.self_attn.q_proj.out_features != qlayer.self_attn.k_proj.out_features:
+                qkt_features = qlayer.self_attn.k_proj.out_features
+            qlayer.register_parameter("qkt_smooth_scale",torch.nn.Parameter(torch.ones(qkt_features,device=dev, dtype=dtype)))
+            is_qwen_gqa = is_qwen and qlayer.self_attn.v_proj.out_features != qlayer.self_attn.o_proj.in_features
             for name,module in qlayer.named_modules():
                 if isinstance(module, QuantLinear):
                     for key in pairs.keys():
+                        if is_qwen_gqa and key == "o_proj":
+                            continue
                         if key in name:
                             act = act_scales[f"{layer_name_prefix}.{i}.{name}"].to(device=dev, dtype=dtype).clamp(min=1e-5)
                             weight = module.weight.abs().max(dim=0)[0].clamp(min=1e-5)
@@ -447,6 +496,11 @@ def omniquant(
                                 shift = torch.zeros_like(scale)
                             qlayer.register_parameter(f"{pairs[key]}_smooth_shift",torch.nn.Parameter(shift))
                             qlayer.register_parameter(f"{pairs[key]}_smooth_scale",torch.nn.Parameter(scale))
+            if is_qwen_gqa:
+                scale, shift = _qwen_gqa_out_smooth_init(layer, qlayer, act_scales, layer_name_prefix, i, args, dev, dtype)
+                if scale is not None:
+                    qlayer.register_parameter("out_smooth_shift", torch.nn.Parameter(shift))
+                    qlayer.register_parameter("out_smooth_scale", torch.nn.Parameter(scale))
                                 
         if args.resume:
             qlayer.load_state_dict(omni_parameters[i], strict=False)
