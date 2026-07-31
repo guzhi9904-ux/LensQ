@@ -174,6 +174,14 @@ def parse_args() -> argparse.Namespace:
         help="Write per-token lens trajectories and first-divergence statistics.",
     )
     parser.add_argument(
+        "--sequential",
+        action="store_true",
+        help=(
+            "Run FP and quantized target passes sequentially. This avoids keeping "
+            "two large models on GPU at once, at the cost of CPU RAM for FP references."
+        ),
+    )
+    parser.add_argument(
         "--trajectory_lens",
         default="tuned",
         choices=["tuned", "logit"],
@@ -840,6 +848,359 @@ def collect_metrics(
     return layer_rows, final_row, trajectory_payload
 
 
+@torch.no_grad()
+def collect_fp_references(
+    fp_model: nn.Module,
+    batches: list[torch.Tensor],
+    cli: argparse.Namespace,
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    """Collect FP references on CPU so the FP model can be released."""
+    fp_model.eval()
+    refs: list[dict[str, Any]] = []
+    num_layers = int(fp_model.config.num_hidden_layers)
+
+    for batch_idx, batch in enumerate(tqdm(batches, desc="diagnostic fp reference")):
+        input_ids = batch.to(device)
+        b_idx, pos_idx = sample_positions(
+            input_ids,
+            max_positions=cli.max_positions,
+            seed=cli.diag_seed + batch_idx,
+        )
+        labels = input_ids[b_idx, pos_idx + 1]
+        fp_out = fp_model(input_ids, output_hidden_states=True, use_cache=False)
+        fp_hidden = fp_out.hidden_states
+
+        refs.append(
+            {
+                "batch_idx": batch_idx,
+                "input_ids": batch.detach().cpu(),
+                "b_idx": b_idx.detach().cpu(),
+                "pos_idx": pos_idx.detach().cpu(),
+                "labels": labels.detach().cpu(),
+                "hidden": [
+                    fp_hidden[layer].detach().cpu() for layer in range(num_layers)
+                ],
+                "final_hidden": fp_hidden[-1].detach().cpu(),
+                "final_logp": fp_out.logits[b_idx, pos_idx]
+                .float()
+                .log_softmax(dim=-1)
+                .detach()
+                .cpu(),
+            }
+        )
+
+        del fp_out, fp_hidden, input_ids
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return refs
+
+
+@torch.no_grad()
+def collect_metrics_from_references(
+    fp_refs: list[dict[str, Any]],
+    target_model: nn.Module,
+    lenses: dict[str, nn.Module],
+    tokenizer: Any,
+    cli: argparse.Namespace,
+    device: torch.device,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+    num_layers = int(target_model.config.num_hidden_layers)
+    layer_meters: list[dict[str, AverageMeter]] = [
+        defaultdict(AverageMeter) for _ in range(num_layers)
+    ]
+    final_meters: dict[str, AverageMeter] = defaultdict(AverageMeter)
+    trajectory_payload: dict[str, Any] | None = None
+    trajectory_layer_meters: list[dict[str, AverageMeter]] | None = None
+    if cli.save_trajectories:
+        if cli.trajectory_lens not in lenses:
+            raise ValueError(
+                f"--trajectory_lens {cli.trajectory_lens!r} is not available. "
+                "Pass --tuned_lens_path or use --trajectory_lens logit."
+            )
+        if cli.trajectory_max_records < 0:
+            raise ValueError("--trajectory_max_records must be non-negative")
+        trajectory_topk = cli.trajectory_topk if cli.trajectory_topk is not None else cli.topk
+        if trajectory_topk <= 0:
+            raise ValueError("--trajectory_topk must be positive")
+        trajectory_layer_meters = [
+            defaultdict(AverageMeter) for _ in range(num_layers)
+        ]
+        trajectory_payload = {
+            "lens": cli.trajectory_lens,
+            "topk": int(trajectory_topk),
+            "kl_threshold": float(cli.trajectory_kl_threshold),
+            "records": [],
+            "first_rows": [],
+            "layer_stats": [],
+        }
+
+    target_model.eval()
+
+    for ref in tqdm(fp_refs, desc=f"diagnostic {cli.target}"):
+        batch_idx = int(ref["batch_idx"])
+        input_ids = ref["input_ids"].to(device)
+        b_idx = ref["b_idx"].to(device)
+        pos_idx = ref["pos_idx"].to(device)
+        labels = ref["labels"].to(device)
+
+        target_out = target_model(input_ids, output_hidden_states=True, use_cache=False)
+        target_hidden = target_out.hidden_states
+        if len(ref["hidden"]) > len(target_hidden):
+            raise RuntimeError(
+                f"Hidden-state count mismatch: FP={len(ref['hidden'])} "
+                f"target={len(target_hidden)}"
+            )
+
+        fp_final_hidden = ref["final_hidden"].to(device)
+        final_sqerr = (fp_final_hidden.float() - target_hidden[-1].float()).pow(2)
+        final_meters["final_hidden_mse"].update_sum(final_sqerr.sum(), final_sqerr.numel())
+
+        fp_final_logp = ref["final_logp"].to(device)
+        target_final_logp = target_out.logits[b_idx, pos_idx].float().log_softmax(dim=-1)
+        final_ce_fp_values = F.nll_loss(
+            fp_final_logp, labels, reduction="none"
+        ).detach().cpu()
+        final_ce_target_values = F.nll_loss(
+            target_final_logp, labels, reduction="none"
+        ).detach().cpu()
+        update_distribution_metrics(
+            final_meters,
+            "final",
+            fp_final_logp,
+            target_final_logp,
+            labels,
+            cli.topk,
+        )
+
+        num_positions = int(labels.numel())
+        first_top1_divergence: list[int | None] = [None] * num_positions
+        first_topk_drop: list[int | None] = [None] * num_positions
+        first_kl_threshold: list[int | None] = [None] * num_positions
+        top1_agree_counts = [0] * num_positions
+        topk_keep_counts = [0] * num_positions
+        kl_sums = [0.0] * num_positions
+        kl_maxes = [0.0] * num_positions
+        saved_local_indices: list[int] = []
+        saved_trajectories: dict[int, list[dict[str, Any]]] = {}
+        if trajectory_payload is not None:
+            remaining = int(cli.trajectory_max_records) - len(trajectory_payload["records"])
+            saved_local_indices = list(range(max(0, min(remaining, num_positions))))
+            saved_trajectories = {idx: [] for idx in saved_local_indices}
+
+        for layer in range(num_layers):
+            fp_h_full = ref["hidden"][layer].to(device)
+            target_h_full = target_hidden[layer]
+            sqerr = (fp_h_full.float() - target_h_full.float()).pow(2)
+            layer_meters[layer]["hidden_mse"].update_sum(sqerr.sum(), sqerr.numel())
+
+            fp_h = fp_h_full[b_idx, pos_idx]
+            target_h = target_h_full[b_idx, pos_idx]
+
+            for lens_name, lens in lenses.items():
+                fp_logp = lens(fp_h, idx=layer).float().log_softmax(dim=-1)
+                target_logp = lens(target_h, idx=layer).float().log_softmax(dim=-1)
+                update_distribution_metrics(
+                    layer_meters[layer],
+                    lens_name,
+                    fp_logp,
+                    target_logp,
+                    labels,
+                    cli.topk,
+                )
+
+                if trajectory_payload is not None and lens_name == trajectory_payload["lens"]:
+                    trajectory_topk = int(trajectory_payload["topk"])
+                    layer_kl = kl_from_logp(fp_logp, target_logp)
+                    fp_top1 = fp_logp.argmax(dim=-1)
+                    target_top1 = target_logp.argmax(dim=-1)
+                    top1_agree = fp_top1 == target_top1
+                    target_topk = target_logp.topk(
+                        min(trajectory_topk, target_logp.shape[-1]), dim=-1
+                    ).indices
+                    fp_top1_in_target_topk = (
+                        target_topk == fp_top1.unsqueeze(-1)
+                    ).any(dim=-1)
+                    fp_top1_target_score = target_logp.gather(
+                        -1, fp_top1.unsqueeze(-1)
+                    ).squeeze(-1)
+                    fp_top1_rank_in_target = (
+                        target_logp > fp_top1_target_score.unsqueeze(-1)
+                    ).sum(dim=-1) + 1
+
+                    assert trajectory_layer_meters is not None
+                    trajectory_layer_meters[layer]["top1_agreement"].update_values(
+                        top1_agree.float()
+                    )
+                    trajectory_layer_meters[layer][
+                        f"fp_top1_in_target_top{trajectory_topk}"
+                    ].update_values(fp_top1_in_target_topk.float())
+                    trajectory_layer_meters[layer]["fp_top1_rank_in_target"].update_values(
+                        fp_top1_rank_in_target.float()
+                    )
+                    trajectory_layer_meters[layer]["kl_fp_to_target"].update_values(
+                        layer_kl
+                    )
+
+                    layer_kl_cpu = layer_kl.detach().cpu()
+                    top1_agree_cpu = top1_agree.detach().cpu()
+                    topk_keep_cpu = fp_top1_in_target_topk.detach().cpu()
+                    rank_cpu = fp_top1_rank_in_target.detach().cpu()
+                    for local_idx in range(num_positions):
+                        kl_value = float(layer_kl_cpu[local_idx].item())
+                        kl_sums[local_idx] += kl_value
+                        kl_maxes[local_idx] = max(kl_maxes[local_idx], kl_value)
+                        if bool(top1_agree_cpu[local_idx].item()):
+                            top1_agree_counts[local_idx] += 1
+                        elif first_top1_divergence[local_idx] is None:
+                            first_top1_divergence[local_idx] = layer
+
+                        if bool(topk_keep_cpu[local_idx].item()):
+                            topk_keep_counts[local_idx] += 1
+                        elif first_topk_drop[local_idx] is None:
+                            first_topk_drop[local_idx] = layer
+
+                        if (
+                            first_kl_threshold[local_idx] is None
+                            and kl_value >= float(trajectory_payload["kl_threshold"])
+                        ):
+                            first_kl_threshold[local_idx] = layer
+
+                    for local_idx in saved_local_indices:
+                        fp_top1_id = int(fp_top1[local_idx].detach().cpu().item())
+                        target_top1_id = int(target_top1[local_idx].detach().cpu().item())
+                        target_rank = int(rank_cpu[local_idx].item())
+                        fp_topk_entries = top_token_entries(
+                            fp_logp[local_idx], tokenizer, trajectory_topk
+                        )
+                        target_topk_entries = top_token_entries(
+                            target_logp[local_idx], tokenizer, trajectory_topk
+                        )
+                        fp_topk_ids = {entry["id"] for entry in fp_topk_entries}
+                        target_topk_ids = {entry["id"] for entry in target_topk_entries}
+                        saved_trajectories[local_idx].append(
+                            {
+                                "layer": layer,
+                                "kl_fp_to_target": float(layer_kl_cpu[local_idx].item()),
+                                "top1_agree": bool(top1_agree_cpu[local_idx].item()),
+                                f"fp_top1_in_target_top{trajectory_topk}": bool(
+                                    topk_keep_cpu[local_idx].item()
+                                ),
+                                f"top{trajectory_topk}_overlap": (
+                                    len(fp_topk_ids & target_topk_ids)
+                                    / float(min(trajectory_topk, fp_logp.shape[-1]))
+                                ),
+                                "fp_top1_rank_in_target": target_rank,
+                                "fp_top1_id": fp_top1_id,
+                                "fp_top1_token": decode_token_id(tokenizer, fp_top1_id),
+                                "fp_top1_prob": float(
+                                    fp_logp[local_idx, fp_top1_id]
+                                    .exp()
+                                    .detach()
+                                    .cpu()
+                                    .item()
+                                ),
+                                "target_top1_id": target_top1_id,
+                                "target_top1_token": decode_token_id(
+                                    tokenizer, target_top1_id
+                                ),
+                                "target_top1_prob": float(
+                                    target_logp[local_idx, target_top1_id]
+                                    .exp()
+                                    .detach()
+                                    .cpu()
+                                    .item()
+                                ),
+                                "fp_topk": fp_topk_entries,
+                                "target_topk": target_topk_entries,
+                            }
+                        )
+
+            del fp_h_full
+
+        if trajectory_payload is not None:
+            labels_cpu = labels.detach().cpu()
+            b_idx_cpu = b_idx.detach().cpu()
+            pos_idx_cpu = pos_idx.detach().cpu()
+            for local_idx in range(num_positions):
+                sample_row = int(b_idx_cpu[local_idx].item())
+                position = int(pos_idx_cpu[local_idx].item())
+                label_id = int(labels_cpu[local_idx].item())
+                final_ce_fp = float(final_ce_fp_values[local_idx].item())
+                final_ce_target = float(final_ce_target_values[local_idx].item())
+                first_row = {
+                    "sample_id": batch_idx,
+                    "batch_row": sample_row,
+                    "position": position,
+                    "label_id": label_id,
+                    "label_token": decode_token_id(tokenizer, label_id),
+                    "final_ce_fp": final_ce_fp,
+                    "final_ce_target": final_ce_target,
+                    "final_ce_delta": final_ce_target - final_ce_fp,
+                    "first_top1_divergence_layer": maybe_int(
+                        first_top1_divergence[local_idx]
+                    ),
+                    f"first_fp_top1_drop_from_target_top{trajectory_payload['topk']}_layer": maybe_int(
+                        first_topk_drop[local_idx]
+                    ),
+                    "first_kl_threshold_layer": maybe_int(
+                        first_kl_threshold[local_idx]
+                    ),
+                    "top1_agreement_rate": top1_agree_counts[local_idx]
+                    / float(num_layers),
+                    f"fp_top1_in_target_top{trajectory_payload['topk']}_rate": topk_keep_counts[
+                        local_idx
+                    ]
+                    / float(num_layers),
+                    "mean_kl_fp_to_target": kl_sums[local_idx] / float(num_layers),
+                    "max_kl_fp_to_target": kl_maxes[local_idx],
+                }
+                trajectory_payload["first_rows"].append(first_row)
+
+                if local_idx in saved_trajectories:
+                    current_id = int(input_ids[sample_row, position].detach().cpu().item())
+                    context_start = max(
+                        0, position - int(cli.trajectory_context_tokens) + 1
+                    )
+                    record = dict(first_row)
+                    record.update(
+                        {
+                            "input_token_id": current_id,
+                            "input_token": decode_token_id(tokenizer, current_id),
+                            "context_tail": decode_token_ids(
+                                tokenizer,
+                                input_ids[sample_row, context_start : position + 1],
+                            ),
+                            "trajectory": saved_trajectories[local_idx],
+                        }
+                    )
+                    trajectory_payload["records"].append(record)
+
+        del target_out, target_hidden, input_ids, fp_final_hidden
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    layer_rows = []
+    for layer, meters in enumerate(layer_meters):
+        row: dict[str, Any] = {"layer": layer}
+        row.update({name: meter.avg for name, meter in sorted(meters.items())})
+        layer_rows.append(row)
+
+    final_row = {name: meter.avg for name, meter in sorted(final_meters.items())}
+    if trajectory_payload is not None:
+        assert trajectory_layer_meters is not None
+        for layer, meters in enumerate(trajectory_layer_meters):
+            row: dict[str, Any] = {"layer": layer}
+            row.update({name: meter.avg for name, meter in sorted(meters.items())})
+            trajectory_payload["layer_stats"].append(row)
+        trajectory_payload["summary"] = build_trajectory_summary(
+            trajectory_payload,
+            num_layers=num_layers,
+        )
+    return layer_rows, final_row, trajectory_payload
+
+
 def layer_histogram(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(Counter("none" if row.get(key) is None else str(row.get(key)) for row in rows))
 
@@ -1065,23 +1426,45 @@ def main() -> None:
     LOGGER.info("Loading lenses")
     lenses = build_lenses(cli, fp_lm.model, device)
 
-    LOGGER.info("Loading target model for %s", cli.target)
-    target_lm = build_lm(cli)
-    target_quant_args = quantize_target_lm(target_lm, cli, device)
-
     LOGGER.info("Building diagnostic batches")
     batches = build_diagnostic_batches(cli)
 
-    LOGGER.info("Collecting metrics")
-    layer_rows, final_metrics, trajectory_payload = collect_metrics(
-        fp_lm.model,
-        target_lm.model,
-        lenses,
-        fp_lm.tokenizer,
-        batches,
-        cli,
-        device,
-    )
+    if cli.sequential:
+        LOGGER.info("Collecting FP references in sequential mode")
+        fp_refs = collect_fp_references(fp_lm.model, batches, cli, device)
+        tokenizer = fp_lm.tokenizer
+        del fp_lm
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        LOGGER.info("Loading target model for %s", cli.target)
+        target_lm = build_lm(cli)
+        target_quant_args = quantize_target_lm(target_lm, cli, device)
+
+        LOGGER.info("Collecting metrics from FP references")
+        layer_rows, final_metrics, trajectory_payload = collect_metrics_from_references(
+            fp_refs,
+            target_lm.model,
+            lenses,
+            tokenizer,
+            cli,
+            device,
+        )
+    else:
+        LOGGER.info("Loading target model for %s", cli.target)
+        target_lm = build_lm(cli)
+        target_quant_args = quantize_target_lm(target_lm, cli, device)
+
+        LOGGER.info("Collecting metrics")
+        layer_rows, final_metrics, trajectory_payload = collect_metrics(
+            fp_lm.model,
+            target_lm.model,
+            lenses,
+            fp_lm.tokenizer,
+            batches,
+            cli,
+            device,
+        )
 
     write_csv(output_dir / "layer_metrics.csv", layer_rows)
     summary = {
