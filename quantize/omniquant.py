@@ -28,6 +28,32 @@ def get_named_linears(module):
     return {name: m for name, m in module.named_modules() if isinstance(m, QuantLinear)}
 
 
+def _resolve_model_dtype(args, model):
+    dtype_arg = str(getattr(args, "model_dtype", "float16")).lower()
+    if dtype_arg == "auto":
+        try:
+            return next(model.parameters()).dtype
+        except StopIteration:
+            return torch.float16
+    dtype_map = {
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+    }
+    if dtype_arg not in dtype_map:
+        raise ValueError(f"Unsupported model dtype: {dtype_arg}")
+    return dtype_map[dtype_arg]
+
+
+def _autocast_context(dtype):
+    if dtype == torch.float32:
+        return nullcontext
+    return lambda: torch.cuda.amp.autocast(dtype=dtype)
+
+
 def add_new_module(name, original_module, added_module):
     levels = name.split('.')
     if len(levels) > 1:
@@ -337,12 +363,13 @@ def omniquant(
     lensq_lens = _load_lensq_lens(model, args, dev, logger)
     
     layers[0] = layers[0].to(dev)
+    model_dtype = _resolve_model_dtype(args, model)
     if args.deactive_amp and args.epochs>0:
         dtype = torch.float
         traincast = nullcontext
     else:
-        dtype = torch.float16
-        traincast = torch.cuda.amp.autocast
+        dtype = model_dtype
+        traincast = _autocast_context(dtype)
     inps = torch.zeros(
         (args.nsamples, lm.seqlen, model.config.hidden_size), dtype=dtype, device=dev
     )
@@ -451,7 +478,7 @@ def omniquant(
         set_quant_state(qlayer, weight_quant=False, act_quant=False)
         if args.epochs > 0:
             with torch.no_grad():
-                with torch.cuda.amp.autocast():
+                with traincast():
                     for j in range(args.nsamples):
                         fp_inps[j] = _layer_hidden(
                             qlayer(
@@ -576,7 +603,7 @@ def omniquant(
         if args.deactive_amp:
             qlayer.float()
         else:
-            qlayer.half()
+            qlayer.to(dtype=dtype)
         # real smooth and quantization
         smooth_and_quant_inplace(qlayer, args, is_llama)
         if args.epochs>0:

@@ -12,6 +12,7 @@ import torch.nn as nn
 import functools
 from tqdm import tqdm
 from datautils import get_loaders
+from models.LMClass import resolve_torch_dtype
 try:
     from llava.model import *   # required for llava
 except ImportError:
@@ -95,8 +96,8 @@ def get_act_shifts(model, dataloader, num_samples=128):
 
 
 
-def build_model_and_tokenizer(model_name, attn_implementation="eager"):
-    kwargs = {"torch_dtype": torch.float16, "device_map": "auto"}
+def build_model_and_tokenizer(model_name, attn_implementation="eager", model_dtype="float16"):
+    kwargs = {"torch_dtype": resolve_torch_dtype(model_dtype), "device_map": "auto"}
     if attn_implementation:
         kwargs["attn_implementation"] = attn_implementation
     tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -120,6 +121,13 @@ def parse_args():
     parser.add_argument('--seq-len', type=int, default=2048)
     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
     parser.add_argument(
+        "--model_dtype",
+        type=str,
+        default="float16",
+        choices=["auto", "float16", "bfloat16", "float32"],
+        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
+    )
+    parser.add_argument(
         "--attn_implementation",
         type=str,
         default="eager",
@@ -133,7 +141,11 @@ def parse_args():
 @torch.no_grad()
 def main():
     args = parse_args()
-    model, tokenizer = build_model_and_tokenizer(args.model, args.attn_implementation)
+    model, tokenizer = build_model_and_tokenizer(
+        args.model,
+        args.attn_implementation,
+        args.model_dtype,
+    )
     dataloader, _ = get_loaders(
     args.calib_dataset,
     nsamples=args.num_samples,

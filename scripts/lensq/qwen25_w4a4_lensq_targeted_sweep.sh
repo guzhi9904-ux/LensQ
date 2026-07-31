@@ -6,10 +6,18 @@ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-I
 TUNED_LENS_REPO="${TUNED_LENS_REPO:-$ROOT/tuned-lens}"
 TUNED_LENS_PATH="${TUNED_LENS_PATH:-$ROOT/tuned_lens/qwen2.5-7b-instruct_wikitext2_50steps}"
 NET="${NET:-qwen2.5-7b-instruct}"
+MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
 NSAMPLES="${NSAMPLES:-64}"
 EPOCHS="${EPOCHS:-10}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/resolve_model_path.sh"
+MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
+
 export PYTHONPATH="$TUNED_LENS_REPO:${PYTHONPATH:-}"
+
+echo "Using MODEL_PATH=$MODEL_PATH"
+echo "Using MODEL_DTYPE=$MODEL_DTYPE"
 
 run_lensq() {
   local output_dir="$1"
@@ -21,6 +29,7 @@ run_lensq() {
     --nsamples "$NSAMPLES" \
     --epochs "$EPOCHS" \
     --wbits 4 --abits 4 \
+    --model_dtype "$MODEL_DTYPE" \
     --lwc --let \
     --alpha 0.75 \
     --lensq \

@@ -9,6 +9,34 @@ from tqdm import tqdm
 import pdb
 
 
+def resolve_torch_dtype(model_dtype="float16", config=None):
+    if model_dtype is None:
+        model_dtype = "float16"
+    if isinstance(model_dtype, torch.dtype):
+        return model_dtype
+    model_dtype = str(model_dtype).lower()
+    if model_dtype == "auto":
+        config_dtype = getattr(config, "torch_dtype", None)
+        if isinstance(config_dtype, torch.dtype):
+            return config_dtype
+        if isinstance(config_dtype, str):
+            return resolve_torch_dtype(config_dtype.replace("torch.", ""))
+        return torch.float16
+    dtype_map = {
+        "fp16": torch.float16,
+        "float16": torch.float16,
+        "half": torch.float16,
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp32": torch.float32,
+        "float32": torch.float32,
+        "float": torch.float32,
+    }
+    if model_dtype not in dtype_map:
+        raise ValueError(f"Unsupported model dtype: {model_dtype}")
+    return dtype_map[model_dtype]
+
+
 class LMClass(BaseLM):
     def __init__(self, args):
 
@@ -23,6 +51,10 @@ class LMClass(BaseLM):
         config = AutoConfig.from_pretrained(
             args.model, attn_implementation=args.attn_implementation
         )
+        self.torch_dtype = resolve_torch_dtype(
+            getattr(args, "model_dtype", "float16"),
+            config=config,
+        )
 
         self.tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=False,legacy=False)
         # Loading without device_map keeps the default CPU placement and avoids an
@@ -30,7 +62,7 @@ class LMClass(BaseLM):
         self.model = AutoModelForCausalLM.from_pretrained(
             args.model,
             config=config,
-            torch_dtype=torch.float16,
+            torch_dtype=self.torch_dtype,
         )
         self.seqlen = self.model.config.max_position_embeddings
         self.model.eval()

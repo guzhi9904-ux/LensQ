@@ -158,6 +158,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", help="'auto', 'cpu', 'cuda', or cuda device.")
     parser.add_argument("--seed", type=int, default=2)
     parser.add_argument(
+        "--model_dtype",
+        default="float16",
+        choices=["auto", "float16", "bfloat16", "float32"],
+        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
+    )
+    parser.add_argument(
         "--attn_implementation",
         default="eager",
         choices=["eager", "sdpa", "flash_attention_2"],
@@ -223,6 +229,7 @@ def build_lm(cli: argparse.Namespace) -> LMClass:
     lm_args = SimpleNamespace(
         model=cli.model,
         batch_size=1,
+        model_dtype=cli.model_dtype,
         attn_implementation=cli.attn_implementation,
     )
     lm = LMClass(lm_args)
@@ -273,6 +280,7 @@ def build_quant_args(cli: argparse.Namespace, target: str) -> SimpleNamespace:
         limit=-1,
         multigpu=False,
         deactive_amp=False,
+        model_dtype=cli.model_dtype,
         attn_implementation=cli.attn_implementation,
         net=net,
         act_scales=cli.act_scales or f"./act_scales/{net}.pt",

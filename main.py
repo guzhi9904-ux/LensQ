@@ -141,7 +141,7 @@ def evaluate(lm, args, logger):
                     outputs = lm.model.transformer(batch)
                 hidden_states = outputs[0]
                 logits = lm.model.lm_head(hidden_states)
-                shift_logits = logits[:, :-1, :]
+                shift_logits = logits[:, :-1, :].float()
                 shift_labels = testenc[:, (i * lm.seqlen) : ((i + 1) * lm.seqlen)][
                     :, 1:
                 ].to(lm.model.lm_head.weight.device)
@@ -258,6 +258,13 @@ def main():
     parser.add_argument("--limit", type=int, default=-1)
     parser.add_argument("--multigpu", action="store_true", help="at eval, map model to multiple gpus")
     parser.add_argument("--deactive_amp", action="store_true", help="deactivate AMP when 8<=bits<16")
+    parser.add_argument(
+        "--model_dtype",
+        type=str,
+        default="float16",
+        choices=["auto", "float16", "bfloat16", "float32"],
+        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
+    )
     parser.add_argument(
         "--attn_implementation",
         type=str, required=False, default="eager",
