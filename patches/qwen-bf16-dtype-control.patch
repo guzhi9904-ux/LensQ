@@ -1,0 +1,478 @@
+From 120e8a7052911f0810e171b687c0738ce978293d Mon Sep 17 00:00:00 2001
+From: guzhi <guzhi9904@gmail.com>
+Date: Fri, 31 Jul 2026 12:33:50 +0800
+Subject: [PATCH] Add bf16 dtype control for Qwen experiments
+
+---
+ generate_act_scale_shift.py                   | 18 ++++++++--
+ main.py                                       |  9 ++++-
+ models/LMClass.py                             | 34 +++++++++++++++++-
+ quantize/omniquant.py                         | 35 ++++++++++++++++---
+ scripts/lensq/lens_diagnostic.py              |  8 +++++
+ scripts/lensq/qwen25_generate_act_stats.sh    | 14 ++++++++
+ .../lensq/qwen25_train_tuned_lens_smoke.sh    | 28 ++++++++++++---
+ .../lensq/qwen25_w4a4_lensq_targeted_sweep.sh |  9 +++++
+ scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh  | 10 ++++++
+ scripts/lensq/qwen25_w4a4_trajectory_diag.sh  |  9 +++++
+ scripts/lensq/resolve_model_path.sh           | 21 +++++++++++
+ 11 files changed, 181 insertions(+), 14 deletions(-)
+ create mode 100644 scripts/lensq/resolve_model_path.sh
+
+diff --git a/generate_act_scale_shift.py b/generate_act_scale_shift.py
+index 5cad7ca..c0f075c 100644
+--- a/generate_act_scale_shift.py
++++ b/generate_act_scale_shift.py
+@@ -12,6 +12,7 @@ import torch.nn as nn
+ import functools
+ from tqdm import tqdm
+ from datautils import get_loaders
++from models.LMClass import resolve_torch_dtype
+ try:
+     from llava.model import *   # required for llava
+ except ImportError:
+@@ -95,8 +96,8 @@ def get_act_shifts(model, dataloader, num_samples=128):
+ 
+ 
+ 
+-def build_model_and_tokenizer(model_name, attn_implementation="eager"):
+-    kwargs = {"torch_dtype": torch.float16, "device_map": "auto"}
++def build_model_and_tokenizer(model_name, attn_implementation="eager", model_dtype="float16"):
++    kwargs = {"torch_dtype": resolve_torch_dtype(model_dtype), "device_map": "auto"}
+     if attn_implementation:
+         kwargs["attn_implementation"] = attn_implementation
+     tokenizer = AutoTokenizer.from_pretrained(model_name)
+@@ -119,6 +120,13 @@ def parse_args():
+     parser.add_argument('--num-samples', type=int, default=128)
+     parser.add_argument('--seq-len', type=int, default=2048)
+     parser.add_argument("--seed", type=int, default=2, help="Seed for sampling the calibration data.")
++    parser.add_argument(
++        "--model_dtype",
++        type=str,
++        default="float16",
++        choices=["auto", "float16", "bfloat16", "float32"],
++        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
++    )
+     parser.add_argument(
+         "--attn_implementation",
+         type=str,
+@@ -133,7 +141,11 @@ def parse_args():
+ @torch.no_grad()
+ def main():
+     args = parse_args()
+-    model, tokenizer = build_model_and_tokenizer(args.model, args.attn_implementation)
++    model, tokenizer = build_model_and_tokenizer(
++        args.model,
++        args.attn_implementation,
++        args.model_dtype,
++    )
+     dataloader, _ = get_loaders(
+     args.calib_dataset,
+     nsamples=args.num_samples,
+diff --git a/main.py b/main.py
+index 210070d..0e0253f 100644
+--- a/main.py
++++ b/main.py
+@@ -141,7 +141,7 @@ def evaluate(lm, args, logger):
+                     outputs = lm.model.transformer(batch)
+                 hidden_states = outputs[0]
+                 logits = lm.model.lm_head(hidden_states)
+-                shift_logits = logits[:, :-1, :]
++                shift_logits = logits[:, :-1, :].float()
+                 shift_labels = testenc[:, (i * lm.seqlen) : ((i + 1) * lm.seqlen)][
+                     :, 1:
+                 ].to(lm.model.lm_head.weight.device)
+@@ -258,6 +258,13 @@ def main():
+     parser.add_argument("--limit", type=int, default=-1)
+     parser.add_argument("--multigpu", action="store_true", help="at eval, map model to multiple gpus")
+     parser.add_argument("--deactive_amp", action="store_true", help="deactivate AMP when 8<=bits<16")
++    parser.add_argument(
++        "--model_dtype",
++        type=str,
++        default="float16",
++        choices=["auto", "float16", "bfloat16", "float32"],
++        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
++    )
+     parser.add_argument(
+         "--attn_implementation",
+         type=str, required=False, default="eager",
+diff --git a/models/LMClass.py b/models/LMClass.py
+index 019cb9d..c7b5321 100644
+--- a/models/LMClass.py
++++ b/models/LMClass.py
+@@ -9,6 +9,34 @@ from tqdm import tqdm
+ import pdb
+ 
+ 
++def resolve_torch_dtype(model_dtype="float16", config=None):
++    if model_dtype is None:
++        model_dtype = "float16"
++    if isinstance(model_dtype, torch.dtype):
++        return model_dtype
++    model_dtype = str(model_dtype).lower()
++    if model_dtype == "auto":
++        config_dtype = getattr(config, "torch_dtype", None)
++        if isinstance(config_dtype, torch.dtype):
++            return config_dtype
++        if isinstance(config_dtype, str):
++            return resolve_torch_dtype(config_dtype.replace("torch.", ""))
++        return torch.float16
++    dtype_map = {
++        "fp16": torch.float16,
++        "float16": torch.float16,
++        "half": torch.float16,
++        "bf16": torch.bfloat16,
++        "bfloat16": torch.bfloat16,
++        "fp32": torch.float32,
++        "float32": torch.float32,
++        "float": torch.float32,
++    }
++    if model_dtype not in dtype_map:
++        raise ValueError(f"Unsupported model dtype: {model_dtype}")
++    return dtype_map[model_dtype]
++
++
+ class LMClass(BaseLM):
+     def __init__(self, args):
+ 
+@@ -23,6 +51,10 @@ class LMClass(BaseLM):
+         config = AutoConfig.from_pretrained(
+             args.model, attn_implementation=args.attn_implementation
+         )
++        self.torch_dtype = resolve_torch_dtype(
++            getattr(args, "model_dtype", "float16"),
++            config=config,
++        )
+ 
+         self.tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=False,legacy=False)
+         # Loading without device_map keeps the default CPU placement and avoids an
+@@ -30,7 +62,7 @@ class LMClass(BaseLM):
+         self.model = AutoModelForCausalLM.from_pretrained(
+             args.model,
+             config=config,
+-            torch_dtype=torch.float16,
++            torch_dtype=self.torch_dtype,
+         )
+         self.seqlen = self.model.config.max_position_embeddings
+         self.model.eval()
+diff --git a/quantize/omniquant.py b/quantize/omniquant.py
+index 9204e8a..6c1afaa 100644
+--- a/quantize/omniquant.py
++++ b/quantize/omniquant.py
+@@ -28,6 +28,32 @@ def get_named_linears(module):
+     return {name: m for name, m in module.named_modules() if isinstance(m, QuantLinear)}
+ 
+ 
++def _resolve_model_dtype(args, model):
++    dtype_arg = str(getattr(args, "model_dtype", "float16")).lower()
++    if dtype_arg == "auto":
++        try:
++            return next(model.parameters()).dtype
++        except StopIteration:
++            return torch.float16
++    dtype_map = {
++        "float16": torch.float16,
++        "fp16": torch.float16,
++        "bfloat16": torch.bfloat16,
++        "bf16": torch.bfloat16,
++        "float32": torch.float32,
++        "fp32": torch.float32,
++    }
++    if dtype_arg not in dtype_map:
++        raise ValueError(f"Unsupported model dtype: {dtype_arg}")
++    return dtype_map[dtype_arg]
++
++
++def _autocast_context(dtype):
++    if dtype == torch.float32:
++        return nullcontext
++    return lambda: torch.cuda.amp.autocast(dtype=dtype)
++
++
+ def add_new_module(name, original_module, added_module):
+     levels = name.split('.')
+     if len(levels) > 1:
+@@ -337,12 +363,13 @@ def omniquant(
+     lensq_lens = _load_lensq_lens(model, args, dev, logger)
+     
+     layers[0] = layers[0].to(dev)
++    model_dtype = _resolve_model_dtype(args, model)
+     if args.deactive_amp and args.epochs>0:
+         dtype = torch.float
+         traincast = nullcontext
+     else:
+-        dtype = torch.float16
+-        traincast = torch.cuda.amp.autocast
++        dtype = model_dtype
++        traincast = _autocast_context(dtype)
+     inps = torch.zeros(
+         (args.nsamples, lm.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+     )
+@@ -451,7 +478,7 @@ def omniquant(
+         set_quant_state(qlayer, weight_quant=False, act_quant=False)
+         if args.epochs > 0:
+             with torch.no_grad():
+-                with torch.cuda.amp.autocast():
++                with traincast():
+                     for j in range(args.nsamples):
+                         fp_inps[j] = _layer_hidden(
+                             qlayer(
+@@ -576,7 +603,7 @@ def omniquant(
+         if args.deactive_amp:
+             qlayer.float()
+         else:
+-            qlayer.half()
++            qlayer.to(dtype=dtype)
+         # real smooth and quantization
+         smooth_and_quant_inplace(qlayer, args, is_llama)
+         if args.epochs>0:
+diff --git a/scripts/lensq/lens_diagnostic.py b/scripts/lensq/lens_diagnostic.py
+index b667d7e..2385f6f 100644
+--- a/scripts/lensq/lens_diagnostic.py
++++ b/scripts/lensq/lens_diagnostic.py
+@@ -157,6 +157,12 @@ def parse_args() -> argparse.Namespace:
+     parser.add_argument("--plot", action="store_true", help="Write layer_metrics.png if matplotlib is installed.")
+     parser.add_argument("--device", default="auto", help="'auto', 'cpu', 'cuda', or cuda device.")
+     parser.add_argument("--seed", type=int, default=2)
++    parser.add_argument(
++        "--model_dtype",
++        default="float16",
++        choices=["auto", "float16", "bfloat16", "float32"],
++        help="dtype used when loading the HF model; use bfloat16 for Qwen-family models",
++    )
+     parser.add_argument(
+         "--attn_implementation",
+         default="eager",
+@@ -223,6 +229,7 @@ def build_lm(cli: argparse.Namespace) -> LMClass:
+     lm_args = SimpleNamespace(
+         model=cli.model,
+         batch_size=1,
++        model_dtype=cli.model_dtype,
+         attn_implementation=cli.attn_implementation,
+     )
+     lm = LMClass(lm_args)
+@@ -273,6 +280,7 @@ def build_quant_args(cli: argparse.Namespace, target: str) -> SimpleNamespace:
+         limit=-1,
+         multigpu=False,
+         deactive_amp=False,
++        model_dtype=cli.model_dtype,
+         attn_implementation=cli.attn_implementation,
+         net=net,
+         act_scales=cli.act_scales or f"./act_scales/{net}.pt",
+diff --git a/scripts/lensq/qwen25_generate_act_stats.sh b/scripts/lensq/qwen25_generate_act_stats.sh
+index f6b2237..df29811 100644
+--- a/scripts/lensq/qwen25_generate_act_stats.sh
++++ b/scripts/lensq/qwen25_generate_act_stats.sh
+@@ -4,6 +4,19 @@ set -euo pipefail
+ ROOT="${ROOT:-/share/home/tm902089733300000/a913520780/chengkang}"
+ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-Instruct}"
+ NET="${NET:-qwen2.5-7b-instruct}"
++MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
++OMNIQUANT_WIKITEXT2_TRAIN_JSONL="${OMNIQUANT_WIKITEXT2_TRAIN_JSONL:-$ROOT/data/wikitext2_train_tuned_lens.jsonl}"
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/resolve_model_path.sh"
++MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
++
++export OMNIQUANT_WIKITEXT2_TRAIN_JSONL
++export OMNIQUANT_WIKITEXT2_ALLOW_TRAIN_AS_TEST=1
++
++echo "Using MODEL_PATH=$MODEL_PATH"
++echo "Using MODEL_DTYPE=$MODEL_DTYPE"
++echo "Using OMNIQUANT_WIKITEXT2_TRAIN_JSONL=$OMNIQUANT_WIKITEXT2_TRAIN_JSONL"
+ 
+ python generate_act_scale_shift.py \
+   --model "$MODEL_PATH" \
+@@ -11,6 +24,7 @@ python generate_act_scale_shift.py \
+   --calib_dataset wikitext2 \
+   --num-samples 128 \
+   --seq-len 2048 \
++  --model_dtype "$MODEL_DTYPE" \
+   --attn_implementation eager \
+   --scales-output-path act_scales \
+   --shifts-output-path act_shifts
+diff --git a/scripts/lensq/qwen25_train_tuned_lens_smoke.sh b/scripts/lensq/qwen25_train_tuned_lens_smoke.sh
+index 6cfd49a..a06c217 100644
+--- a/scripts/lensq/qwen25_train_tuned_lens_smoke.sh
++++ b/scripts/lensq/qwen25_train_tuned_lens_smoke.sh
+@@ -5,9 +5,27 @@ ROOT="${ROOT:-/share/home/tm902089733300000/a913520780/chengkang}"
+ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-Instruct}"
+ TUNED_LENS_REPO="${TUNED_LENS_REPO:-$ROOT/tuned-lens}"
+ TUNED_LENS_OUTPUT="${TUNED_LENS_OUTPUT:-$ROOT/tuned_lens/qwen2.5-7b-instruct_wikitext2_50steps}"
++TUNED_LENS_DATA_PATH="${TUNED_LENS_DATA_PATH:-}"
++TUNED_LENS_NUM_STEPS="${TUNED_LENS_NUM_STEPS:-50}"
++TUNED_LENS_TOKENS_PER_STEP="${TUNED_LENS_TOKENS_PER_STEP:-8192}"
++TUNED_LENS_MAX_SEQ_LEN="${TUNED_LENS_MAX_SEQ_LEN:-512}"
++TUNED_LENS_PER_GPU_BATCH_SIZE="${TUNED_LENS_PER_GPU_BATCH_SIZE:-1}"
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/resolve_model_path.sh"
++MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
+ 
+ export PYTHONPATH="$TUNED_LENS_REPO:${PYTHONPATH:-}"
+ 
++echo "Using MODEL_PATH=$MODEL_PATH"
++
++if [[ -n "$TUNED_LENS_DATA_PATH" ]]; then
++  echo "Using local tuned-lens data: $TUNED_LENS_DATA_PATH"
++  data_args=(--data.name "$TUNED_LENS_DATA_PATH")
++else
++  data_args=(--data.name Salesforce/wikitext wikitext-2-raw-v1 --split train)
++fi
++
+ if [[ -f "$ROOT/LensQ/patches/tuned-lens-qwen2-model-surgery.patch" ]]; then
+   (
+     cd "$TUNED_LENS_REPO"
+@@ -23,9 +41,9 @@ fi
+ 
+ python -m tuned_lens train \
+   --model.name "$MODEL_PATH" \
+-  --data.name Salesforce/wikitext wikitext-2-raw-v1 \
+-  --data.split train \
+-  --num_steps 50 \
+-  --tokens_per_step 32768 \
+-  --dist.per_gpu_batch_size 1 \
++  "${data_args[@]}" \
++  --max_seq_len "$TUNED_LENS_MAX_SEQ_LEN" \
++  --num_steps "$TUNED_LENS_NUM_STEPS" \
++  --tokens_per_step "$TUNED_LENS_TOKENS_PER_STEP" \
++  --per_gpu_batch_size "$TUNED_LENS_PER_GPU_BATCH_SIZE" \
+   --output "$TUNED_LENS_OUTPUT"
+diff --git a/scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh b/scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh
+index e096d4a..4a7a197 100644
+--- a/scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh
++++ b/scripts/lensq/qwen25_w4a4_lensq_targeted_sweep.sh
+@@ -6,11 +6,19 @@ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-I
+ TUNED_LENS_REPO="${TUNED_LENS_REPO:-$ROOT/tuned-lens}"
+ TUNED_LENS_PATH="${TUNED_LENS_PATH:-$ROOT/tuned_lens/qwen2.5-7b-instruct_wikitext2_50steps}"
+ NET="${NET:-qwen2.5-7b-instruct}"
++MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
+ NSAMPLES="${NSAMPLES:-64}"
+ EPOCHS="${EPOCHS:-10}"
+ 
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/resolve_model_path.sh"
++MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
++
+ export PYTHONPATH="$TUNED_LENS_REPO:${PYTHONPATH:-}"
+ 
++echo "Using MODEL_PATH=$MODEL_PATH"
++echo "Using MODEL_DTYPE=$MODEL_DTYPE"
++
+ run_lensq() {
+   local output_dir="$1"
+   shift
+@@ -21,6 +29,7 @@ run_lensq() {
+     --nsamples "$NSAMPLES" \
+     --epochs "$EPOCHS" \
+     --wbits 4 --abits 4 \
++    --model_dtype "$MODEL_DTYPE" \
+     --lwc --let \
+     --alpha 0.75 \
+     --lensq \
+diff --git a/scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh b/scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh
+index 562cd79..bfdb5f2 100644
+--- a/scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh
++++ b/scripts/lensq/qwen25_w4a4_omni_lensq_l002.sh
+@@ -6,6 +6,7 @@ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-I
+ TUNED_LENS_REPO="${TUNED_LENS_REPO:-$ROOT/tuned-lens}"
+ TUNED_LENS_PATH="${TUNED_LENS_PATH:-$ROOT/tuned_lens/qwen2.5-7b-instruct_wikitext2_50steps}"
+ NET="${NET:-qwen2.5-7b-instruct}"
++MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
+ NSAMPLES="${NSAMPLES:-64}"
+ EPOCHS="${EPOCHS:-10}"
+ LENSQ_LAMBDA="${LENSQ_LAMBDA:-0.02}"
+@@ -21,8 +22,15 @@ LENSQ_TAG="${LENSQ_TAG:-l${LENSQ_LAMBDA}}"
+ RUN_BASELINE="${RUN_BASELINE:-1}"
+ RUN_LENSQ="${RUN_LENSQ:-1}"
+ 
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/resolve_model_path.sh"
++MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
++
+ export PYTHONPATH="$TUNED_LENS_REPO:${PYTHONPATH:-}"
+ 
++echo "Using MODEL_PATH=$MODEL_PATH"
++echo "Using MODEL_DTYPE=$MODEL_DTYPE"
++
+ if [[ "$RUN_BASELINE" == "1" ]]; then
+   python main.py \
+     --model "$MODEL_PATH" \
+@@ -31,6 +39,7 @@ if [[ "$RUN_BASELINE" == "1" ]]; then
+     --nsamples "$NSAMPLES" \
+     --epochs "$EPOCHS" \
+     --wbits 4 --abits 4 \
++    --model_dtype "$MODEL_DTYPE" \
+     --lwc --let \
+     --alpha 0.75 \
+     --eval_ppl \
+@@ -48,6 +57,7 @@ if [[ "$RUN_LENSQ" == "1" ]]; then
+     --nsamples "$NSAMPLES" \
+     --epochs "$EPOCHS" \
+     --wbits 4 --abits 4 \
++    --model_dtype "$MODEL_DTYPE" \
+     --lwc --let \
+     --alpha 0.75 \
+     --lensq \
+diff --git a/scripts/lensq/qwen25_w4a4_trajectory_diag.sh b/scripts/lensq/qwen25_w4a4_trajectory_diag.sh
+index f93a360..03f6260 100644
+--- a/scripts/lensq/qwen25_w4a4_trajectory_diag.sh
++++ b/scripts/lensq/qwen25_w4a4_trajectory_diag.sh
+@@ -6,6 +6,7 @@ MODEL_PATH="${MODEL_PATH:-$ROOT/huggingface_cache/hub/models--Qwen--Qwen2.5-7B-I
+ TUNED_LENS_REPO="${TUNED_LENS_REPO:-$ROOT/tuned-lens}"
+ TUNED_LENS_PATH="${TUNED_LENS_PATH:-$ROOT/tuned_lens/qwen2.5-7b-instruct_wikitext2_50steps}"
+ NET="${NET:-qwen2.5-7b-instruct}"
++MODEL_DTYPE="${MODEL_DTYPE:-bfloat16}"
+ NSAMPLES="${NSAMPLES:-64}"
+ EPOCHS="${EPOCHS:-10}"
+ LENSQ_LAMBDA="${LENSQ_LAMBDA:-0.02}"
+@@ -13,13 +14,21 @@ LENSQ_TAG="${LENSQ_TAG:-l${LENSQ_LAMBDA}}"
+ RUN_OMNI_DIAG="${RUN_OMNI_DIAG:-1}"
+ RUN_LENSQ_DIAG="${RUN_LENSQ_DIAG:-1}"
+ 
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++source "$SCRIPT_DIR/resolve_model_path.sh"
++MODEL_PATH="$(resolve_model_path "$MODEL_PATH")"
++
+ export PYTHONPATH="$TUNED_LENS_REPO:${PYTHONPATH:-}"
+ 
++echo "Using MODEL_PATH=$MODEL_PATH"
++echo "Using MODEL_DTYPE=$MODEL_DTYPE"
++
+ common_args=(
+   --model "$MODEL_PATH"
+   --net "$NET"
+   --target omni
+   --wbits 4 --abits 4
++  --model_dtype "$MODEL_DTYPE"
+   --lwc --let
+   --alpha 0.75
+   --calib_dataset wikitext2
+diff --git a/scripts/lensq/resolve_model_path.sh b/scripts/lensq/resolve_model_path.sh
+new file mode 100644
+index 0000000..9bb4790
+--- /dev/null
++++ b/scripts/lensq/resolve_model_path.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++
++resolve_model_path() {
++  local candidate="$1"
++  local config_path=""
++
++  if [[ -f "$candidate/config.json" ]]; then
++    printf '%s\n' "$candidate"
++    return 0
++  fi
++
++  if [[ -d "$candidate/snapshots" ]]; then
++    config_path="$(find "$candidate/snapshots" -mindepth 2 -maxdepth 2 -name config.json -print | sort | head -n 1)"
++    if [[ -n "$config_path" ]]; then
++      dirname "$config_path"
++      return 0
++    fi
++  fi
++
++  printf '%s\n' "$candidate"
++}
+-- 
+2.51.0.windows.1
